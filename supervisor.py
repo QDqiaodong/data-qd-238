@@ -577,3 +577,564 @@ class Supervisor:
 # Descriptive aliases for callers that prefer the rolling-status name.
 RollingStatus = Status
 Instance = InstanceInfo
+
+
+# ----------------------------------------------------------------------
+# A fixed source/worker pair
+# ----------------------------------------------------------------------
+
+
+class Binding:
+    """A read-only pairing claim handed to a trusted configuration adapter."""
+
+    __slots__ = ("_source", "_worker", "_token", "_owner", "_confirmed")
+
+    def __init__(
+        self, source: InstanceInfo, worker: InstanceInfo, token, owner
+    ):
+        self._source = source
+        self._worker = worker
+        self._token = token
+        self._owner = owner
+        self._confirmed = False
+
+    @property
+    def source(self):
+        return self._source
+
+    @property
+    def worker(self):
+        return self._worker
+
+    def __repr__(self):
+        return (
+            f"Binding(source={self._source!r}, "
+            f"worker={self._worker!r})"
+        )
+
+
+class DependencyStatus(NamedTuple):
+    """One read-only reconciliation result for a source/worker pair."""
+
+    source: Status
+    worker: Optional[InstanceInfo]
+    pending_binding: Optional[Binding]
+    worker_serving: bool
+
+
+class DependencySupervisor:
+    """Reconcile a fixed upstream ``source`` and downstream ``worker``.
+
+    The source follows the rolling candidate/confirmation/backoff rules for
+    a single instance.  The worker is started only below a live active
+    source and becomes dispatch-eligible only after a binding between the
+    current source and worker is confirmed and observed by a later
+    reconciliation.
+    """
+
+    MAX_LEASES = 1024
+    MAX_ARGV_ITEMS = 64
+    MAX_ARGV_UTF8 = 16 * 1024
+
+    def __init__(
+        self,
+        source_argv,
+        worker_argv,
+        *,
+        ready_timeout: int = 3,
+        delay: int = 2,
+        max_delay: int = 8,
+    ):
+        self._validate_argv(source_argv)
+        self._validate_argv(worker_argv)
+        if (
+            type(ready_timeout) is not int
+            or not 1 <= ready_timeout <= 10000
+        ):
+            raise ValueError("invalid ready timeout")
+        if (
+            type(delay) is not int
+            or type(max_delay) is not int
+            or not 1 <= delay <= max_delay
+        ):
+            raise ValueError("invalid restart delay")
+
+        self._source_argv = source_argv
+        self._worker_argv = worker_argv
+        self._ready_timeout = ready_timeout
+        self._base, self._cap = delay, max_delay
+
+        self._source_active: Optional[_Instance] = None
+        self._source_warming: Optional[_Instance] = None
+        self._source_next_start: Optional[int] = None
+        self._source_delay = delay
+        self._source_last_failure: Optional[str] = None
+
+        self._worker: Optional[_Instance] = None
+        self._worker_served = False
+        self._worker_next_start: Optional[int] = None
+        self._worker_delay = delay
+        self._worker_serving = False
+
+        self._pending: Optional[Binding] = None
+        self._generation = 1
+        self._binding_seq = 0
+        self._lease_seq = 0
+        self._source_leases: Dict[int, _Instance] = {}
+        self._worker_leases: Dict[int, _Instance] = {}
+        self._owner = object()
+        self._run_dir: Optional[str] = None
+        self._last_tick: Optional[int] = None
+        self._closed = False
+
+    # ------------------------------------------------------------------
+    # Validation and small shared mechanics
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _validate_argv(cls, argv):
+        if (
+            not isinstance(argv, tuple)
+            or not argv
+            or not argv[0]
+            or any(
+                type(arg) is not str or "\0" in arg for arg in argv
+            )
+        ):
+            raise ValueError("expected a nonempty argv tuple")
+        if len(argv) > cls.MAX_ARGV_ITEMS:
+            raise ValueError("too many argv entries")
+        total = 0
+        for arg in argv:
+            total += len(arg.encode("utf-8"))
+        if total > cls.MAX_ARGV_UTF8:
+            raise ValueError("argv is too large in UTF-8 bytes")
+
+    def _validate_tick(self, now):
+        if (
+            type(now) is not int
+            or now < 0
+            or (self._last_tick is not None and now < self._last_tick)
+        ):
+            raise ValueError("ticks must be nonnegative and monotone")
+        self._last_tick = now
+
+    def _ensure_run_dir(self):
+        if self._run_dir is None:
+            self._run_dir = tempfile.mkdtemp(prefix="dep-", dir="/tmp")
+        return self._run_dir
+
+    def _unlink_endpoint(self, inst: _Instance):
+        try:
+            os.unlink(inst.endpoint)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def _invalidate_leases(
+        self, inst: _Instance, leases: Dict[int, _Instance]
+    ):
+        for token in list(inst.tokens):
+            leases.pop(token, None)
+        inst.tokens.clear()
+
+    def _spawn(self, argv: Tuple[str, ...], now: int):
+        run_dir = self._ensure_run_dir()
+        generation = self._generation
+        self._generation += 1
+        endpoint = os.path.join(run_dir, f"instance-{generation}.sock")
+
+        env = dict(os.environ)
+        env["SUPERVISOR_ENDPOINT"] = endpoint
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+        except OSError:
+            return None
+        return _Instance(generation, argv, endpoint, proc, now)
+
+    def _reap(self, inst: _Instance, leases: Dict[int, _Instance]):
+        proc = inst.proc
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        self._invalidate_leases(inst, leases)
+        self._unlink_endpoint(inst)
+
+    def _record_source_failure(self, reason: str, now: int):
+        self._source_last_failure = reason
+        self._source_next_start = now + self._source_delay
+        self._source_delay = min(self._source_delay * 2, self._cap)
+
+    def _record_worker_failure(self, now: int):
+        self._worker_next_start = now + self._worker_delay
+        self._worker_delay = min(self._worker_delay * 2, self._cap)
+
+    def _new_lease(
+        self, inst: _Instance, leases: Dict[int, _Instance]
+    ) -> Lease:
+        if len(leases) >= self.MAX_LEASES:
+            raise OverflowError("too many outstanding leases")
+        self._lease_seq += 1
+        token = self._lease_seq
+        lease = Lease(
+            inst.generation,
+            inst.pid,
+            inst.endpoint,
+            token,
+            self._owner,
+        )
+        leases[token] = inst
+        inst.tokens.add(token)
+        return lease
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def reconcile(self, now: int) -> DependencyStatus:
+        if self._closed:
+            raise RuntimeError("supervisor is closed")
+        self._validate_tick(now)
+
+        source_lost, source_promoted = self._reconcile_source(now)
+        self._reconcile_worker(now, source_lost, source_promoted)
+        return self._status(now)
+
+    def mark_source_ready(self, generation: int) -> bool:
+        """Confirm the current source candidate after an application check."""
+        if self._closed or type(generation) is not int:
+            return False
+        inst = self._source_warming
+        if inst is None or inst.generation != generation:
+            return False
+        if inst.proc.poll() is not None:
+            return False
+        inst.ready = True
+        return True
+
+    def confirm_binding(self, binding) -> bool:
+        """Record that a trusted adapter verified a pending binding."""
+        if self._closed:
+            return False
+        pending = self._pending
+        if (
+            not isinstance(binding, Binding)
+            or binding._owner is not self._owner
+            or binding is not pending
+        ):
+            return False
+        if not self._pair_alive(pending):
+            return False
+        binding._confirmed = True
+        return True
+
+    def acquire(self, role: str) -> Optional[Lease]:
+        """Acquire a lease for ``source`` or ``worker``, or return None."""
+        if role not in ("source", "worker"):
+            raise ValueError("role must be 'source' or 'worker'")
+        if self._closed:
+            return None
+        if role == "source":
+            return self._acquire_source()
+        return self._acquire_worker()
+
+    def release(self, lease) -> bool:
+        """Return a lease. Only the first valid return is successful."""
+        owner = getattr(lease, "_owner_token", None)
+        token = getattr(lease, "_token_value", None)
+        if owner is not self._owner or type(token) is not int:
+            return False
+        if self._closed:
+            return False
+        inst = self._source_leases.get(token)
+        leases = self._source_leases
+        if inst is None:
+            inst = self._worker_leases.get(token)
+            leases = self._worker_leases
+        if inst is None:
+            return False
+        if inst.proc.poll() is not None:
+            self._invalidate_leases(inst, leases)
+            self._unlink_endpoint(inst)
+            return False
+        leases.pop(token, None)
+        inst.tokens.discard(token)
+        return True
+
+    def close(self):
+        """Idempotently reap both roles and invalidate every claim."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._source_active is not None:
+                self._reap(self._source_active, self._source_leases)
+                self._source_active = None
+            if self._source_warming is not None:
+                self._reap(self._source_warming, self._source_leases)
+                self._source_warming = None
+            if self._worker is not None:
+                self._reap(self._worker, self._worker_leases)
+                self._worker = None
+            self._pending = None
+            self._worker_serving = False
+            self._source_leases.clear()
+            self._worker_leases.clear()
+            self._source_next_start = None
+            self._worker_next_start = None
+        finally:
+            if self._run_dir is not None:
+                shutil.rmtree(self._run_dir, ignore_errors=True)
+                self._run_dir = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    # ------------------------------------------------------------------
+    # Reconciliation internals
+    # ------------------------------------------------------------------
+
+    def _pair_alive(self, binding: Binding) -> bool:
+        source = self._source_active
+        worker = self._worker
+        if source is None or worker is None:
+            return False
+        if source.proc.poll() is not None or worker.proc.poll() is not None:
+            return False
+        return (
+            binding._source == source.info()
+            and binding._worker == worker.info()
+        )
+
+    def _reconcile_source(self, now: int):
+        lost = False
+        promoted = False
+
+        if self._source_active is not None:
+            inst = self._source_active
+            if inst.proc.poll() is not None:
+                self._invalidate_leases(inst, self._source_leases)
+                self._unlink_endpoint(inst)
+                self._source_active = None
+                self._record_source_failure("exit", now)
+                lost = True
+
+        if self._source_warming is not None:
+            inst = self._source_warming
+            code = inst.proc.poll()
+            deadline = inst.start_tick + self._ready_timeout
+            if code is not None:
+                self._invalidate_leases(inst, self._source_leases)
+                self._unlink_endpoint(inst)
+                self._source_warming = None
+                self._record_source_failure("exit", now)
+            elif now >= deadline:
+                self._reap(inst, self._source_leases)
+                self._source_warming = None
+                self._record_source_failure("ready_timeout", now)
+            elif inst.ready:
+                self._source_active = inst
+                self._source_warming = None
+                promoted = True
+
+        if promoted:
+            # A different upstream may use a fresh downstream retry budget.
+            self._worker_delay = self._base
+            self._worker_next_start = None
+
+        if (
+            self._source_active is None
+            and self._source_warming is None
+            and (
+                self._source_next_start is None
+                or now >= self._source_next_start
+            )
+        ):
+            inst = self._spawn(self._source_argv, now)
+            if inst is None:
+                self._record_source_failure("start_error", now)
+            else:
+                self._source_warming = inst
+                self._source_next_start = None
+
+        return lost, promoted
+
+    def _reconcile_worker(self, now: int, source_lost: bool, promoted: bool):
+        if source_lost or promoted:
+            self._pending = None
+            self._worker_serving = False
+
+        # An never-bound worker may not wait across an upstream outage.
+        if (
+            source_lost
+            and self._worker is not None
+            and not self._worker_served
+        ):
+            inst = self._worker
+            if inst.proc.poll() is None:
+                self._reap(inst, self._worker_leases)
+            else:
+                self._invalidate_leases(inst, self._worker_leases)
+                self._unlink_endpoint(inst)
+                self._record_worker_failure(now)
+            self._worker = None
+
+        worker = self._worker
+        if worker is not None:
+            if worker.proc.poll() is not None:
+                self._invalidate_leases(worker, self._worker_leases)
+                self._unlink_endpoint(worker)
+                self._worker = None
+                self._pending = None
+                self._worker_serving = False
+                self._worker_served = False
+                self._record_worker_failure(now)
+                worker = None
+            else:
+                if self._pending is not None and not self._pair_alive(
+                    self._pending
+                ):
+                    self._pending = None
+                    self._worker_serving = False
+
+                # Only a freshly launched, not-yet-serving worker has a
+                # candidate deadline.  A retained worker waiting across
+                # upstream faults keeps its process and in-process state.
+                if (
+                    not self._worker_served
+                    and now >= worker.start_tick + self._ready_timeout
+                ):
+                    self._reap(worker, self._worker_leases)
+                    self._worker = None
+                    self._pending = None
+                    self._worker_serving = False
+                    self._record_worker_failure(now)
+                    worker = None
+
+        # Confirm a previously recorded binding only through reconciliation.
+        pending = self._pending
+        if (
+            worker is not None
+            and pending is not None
+            and pending._confirmed
+            and self._pair_alive(pending)
+        ):
+            self._worker_serving = True
+            self._worker_served = True
+            self._pending = None
+
+        # Start a worker only below a live active source.
+        if worker is None and self._source_active is not None:
+            if (
+                self._source_active.proc.poll() is None
+                and (
+                    self._worker_next_start is None
+                    or now >= self._worker_next_start
+                )
+            ):
+                inst = self._spawn(self._worker_argv, now)
+                if inst is None:
+                    self._record_worker_failure(now)
+                else:
+                    self._worker = inst
+                    self._worker_served = False
+                    self._worker_next_start = None
+                    worker = inst
+
+        if (
+            worker is not None
+            and not self._worker_serving
+            and self._pending is None
+            and self._source_active is not None
+            and self._source_active.proc.poll() is None
+            and worker.proc.poll() is None
+        ):
+            self._binding_seq += 1
+            self._pending = Binding(
+                self._source_active.info(),
+                worker.info(),
+                self._binding_seq,
+                self._owner,
+            )
+
+    def _status(self, now: int) -> DependencyStatus:
+        active = (
+            self._source_active.info()
+            if self._source_active is not None
+            else None
+        )
+        warming = (
+            self._source_warming.info()
+            if self._source_warming is not None
+            else None
+        )
+        if active is not None:
+            phase = "running"
+        elif warming is not None:
+            phase = "warming"
+        elif (
+            self._source_next_start is not None
+            and now < self._source_next_start
+        ):
+            phase = "backoff"
+        else:
+            phase = "rolling"
+
+        source_status = Status(
+            phase=phase,
+            pid=active.pid if active is not None else None,
+            next_start=self._source_next_start,
+            active=active,
+            warming=warming,
+            last_failure=self._source_last_failure,
+        )
+        worker = self._worker.info() if self._worker is not None else None
+        return DependencyStatus(
+            source_status,
+            worker,
+            self._pending,
+            self._worker_serving,
+        )
+
+    def _acquire_source(self) -> Optional[Lease]:
+        inst = self._source_active
+        if inst is None:
+            return None
+        if inst.proc.poll() is not None:
+            self._invalidate_leases(inst, self._source_leases)
+            self._unlink_endpoint(inst)
+            return None
+        return self._new_lease(inst, self._source_leases)
+
+    def _acquire_worker(self) -> Optional[Lease]:
+        worker = self._worker
+        source = self._source_active
+        if worker is None or not self._worker_serving:
+            return None
+        if worker.proc.poll() is not None:
+            self._invalidate_leases(worker, self._worker_leases)
+            self._unlink_endpoint(worker)
+            self._worker_serving = False
+            return None
+
+        # A source exit between reconciles immediately revokes downstream
+        # dispatch even while the worker process is still healthy.
+        if source is None or source.proc.poll() is not None:
+            self._worker_serving = False
+            if source is not None:
+                self._invalidate_leases(source, self._source_leases)
+                self._unlink_endpoint(source)
+            return None
+        return self._new_lease(worker, self._worker_leases)

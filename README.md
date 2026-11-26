@@ -32,3 +32,42 @@ python3 demo.py
 
 自制演示启动真实 Python 子进程，每次写一行并以 7 退出；
 预期 `exit=7; restart allowed at tick=2; child runs=2`，tick 1 不启动新进程。
+
+## 上游/下游固定配对
+
+`DependencySupervisor(source_argv, worker_argv, *, ready_timeout=3, delay=2,
+max_delay=8)` 只管一对固定服务，不改动上面两种 `Supervisor` 模式的契约。
+
+```python
+with DependencySupervisor(source, worker) as sup:
+    view = sup.reconcile(0)                 # source 正在候选
+    sup.mark_source_ready(view.source.warming.generation)
+    view = sup.reconcile(0)                 # source 成为现役，worker 启动
+    binding = view.pending_binding           # source/worker 的 InstanceInfo
+    # 可信适配器据此配置下游并验证请求确实到达该上游：
+    #   ... write binding.source.endpoint into worker config ...
+    assert sup.confirm_binding(binding)     # 只记账
+    view = sup.reconcile(0)                 # 同一对存活进程 → worker_serving
+    lease = sup.acquire("worker")
+    ... request via lease.endpoint ...
+    sup.release(lease)
+```
+
+要点：
+
+- `reconcile(now)` 返回 `DependencyStatus`：`source` 是常规滚动 `Status`，
+  `worker` 是当前下游 `InstanceInfo`（或 `None`，存在也不代表可接单代），
+  `pending_binding` 至多一份，`worker_serving` 表示本次调和后下游可派发。
+- 没有存活现役上游时绝不启动下游；上游自身的 `acquire("source")` 与下游
+  各有 1,024 份名额，互不占用。
+- 上游丢失时旧绑定立即失去派发资格。下游若已服务过，可保留原进程（维持
+  进程内状态）等待新上游，也可在调和时回收后另起；未绑定成功过的下游在
+  上游丢失时直接回收。无论哪条路线，都必须对新上游取得一份新绑定并重新
+  确认才能接单。已派出请求不跨故障补发。
+- 下游自行退出只影响下游的重试，不改变上游的服务或退避；新下游需要新的
+  确认，旧确认不可复用。`close()` 幂等，回收双方、取消重试并使所有绑定失效；
+  关闭后 `reconcile` 抛 `RuntimeError`。
+
+测试见 `test_dependency_supervisor.py`：真实 `source`/`worker` 子进程经
+Unix socket 查询，进程状态全部用显式 tick 与 `Popen` 句柄核对。
+
