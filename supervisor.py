@@ -5,7 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from typing import Dict, NamedTuple, Optional, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 
 @dataclass(frozen=True)
@@ -1138,3 +1138,388 @@ class DependencySupervisor:
                 self._unlink_endpoint(source)
             return None
         return self._new_lease(worker, self._worker_leases)
+
+
+# ----------------------------------------------------------------------
+# One supervised service sharing the host's admission slots with jobs
+# ----------------------------------------------------------------------
+
+
+class RunningJob(NamedTuple):
+    """Read-only view of a dispatched diagnostic job."""
+
+    job_id: int
+    pid: int
+    slots: int
+    deadline: int
+
+
+class HostStatus(NamedTuple):
+    """Read-only reconciliation view for a :class:`HostSupervisor`."""
+
+    service_pid: Optional[int]
+    service_next_start: Optional[int]
+    service_last_failure: Optional[str]
+    queued: Tuple[int, ...]
+    running: Tuple[RunningJob, ...]
+
+
+class JobResult(NamedTuple):
+    """The once-available terminal outcome of a diagnostic job."""
+
+    outcome: str
+    returncode: Optional[int]
+
+
+def _validate_host_argv(argv):
+    if (
+        not isinstance(argv, tuple)
+        or not argv
+        or not argv[0]
+        or any(type(arg) is not str or "\0" in arg for arg in argv)
+    ):
+        raise ValueError("expected a nonempty argv tuple")
+    if len(argv) > Supervisor.MAX_ARGV_ITEMS:
+        raise ValueError("too many argv entries")
+    total = 0
+    for arg in argv:
+        total += len(arg.encode("utf-8"))
+    if total > Supervisor.MAX_ARGV_UTF8:
+        raise ValueError("argv is too large in UTF-8 bytes")
+
+
+def _reap_child(proc):
+    """Terminate as needed and fully reap one direct child process."""
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    return proc.returncode
+
+
+class _HostJob:
+    __slots__ = (
+        "job_id",
+        "argv",
+        "slots",
+        "max_ticks",
+        "interruptible",
+        "proc",
+        "start_tick",
+        "deadline",
+        "borrowed",
+        "dispatch_seq",
+        "result",
+    )
+
+    def __init__(self, job_id, argv, slots, max_ticks, interruptible):
+        self.job_id = job_id
+        self.argv = argv
+        self.slots = slots
+        self.max_ticks = max_ticks
+        self.interruptible = interruptible
+        self.proc: Optional[subprocess.Popen] = None
+        self.start_tick: Optional[int] = None
+        self.deadline: Optional[int] = None
+        self.borrowed = False
+        self.dispatch_seq: Optional[int] = None
+        self.result: Optional[JobResult] = None
+
+
+class HostSupervisor:
+    """Supervise one persistent service while admitting one-off jobs.
+
+    The service keeps its single-process lifecycle (poll, reap and the
+    doubling backoff) from the classic :class:`Supervisor`.  Jobs consume the
+    remaining admission slots; while the service is in backoff they may
+    temporarily borrow its reserved slots under the documented admission
+    rules, and interruptible borrowers may be reclaimed when the service is
+    due to restart.
+    """
+
+    MAX_JOBS = 64
+
+    def __init__(
+        self,
+        service_argv,
+        *,
+        total_slots,
+        service_slots,
+        delay=2,
+        max_delay=8,
+    ):
+        _validate_host_argv(service_argv)
+        if type(total_slots) is not int or not 2 <= total_slots <= 16:
+            raise ValueError("total_slots must be an int in [2, 16]")
+        if (
+            type(service_slots) is not int
+            or not 1 <= service_slots <= total_slots - 1
+        ):
+            raise ValueError(
+                "service_slots must be an int in [1, total_slots - 1]"
+            )
+        if (
+            type(delay) is not int
+            or type(max_delay) is not int
+            or not 1 <= delay <= max_delay
+        ):
+            raise ValueError("invalid restart delay")
+
+        self._service_argv = service_argv
+        self._total_slots = total_slots
+        self._service_slots = service_slots
+        self._regular_slots = total_slots - service_slots
+        self._base, self._cap = delay, max_delay
+
+        self._service_proc: Optional[subprocess.Popen] = None
+        self._delay = delay
+        self._next_start: Optional[int] = None
+        self._last_failure: Optional[str] = None
+
+        self._jobs: Dict[int, _HostJob] = {}
+        self._queued: List[_HostJob] = []
+        self._running: List[_HostJob] = []
+        self._job_seq = 0
+        self._dispatch_seq = 0
+        self._last_tick: Optional[int] = None
+        self._closed = False
+
+    # ------------------------------------------------------------------
+    # Validation and admission
+    # ------------------------------------------------------------------
+
+    def _validate_tick(self, now):
+        if (
+            type(now) is not int
+            or now < 0
+            or (self._last_tick is not None and now < self._last_tick)
+        ):
+            raise ValueError("ticks must be nonnegative and monotone")
+        self._last_tick = now
+
+    def submit(self, argv, *, slots, max_ticks, interruptible=False):
+        if self._closed:
+            raise RuntimeError("supervisor is closed")
+        _validate_host_argv(argv)
+        if type(slots) is not int or not 1 <= slots <= self._total_slots:
+            raise ValueError(
+                "slots must be an int in [1, total_slots]"
+            )
+        if type(max_ticks) is not int or not 1 <= max_ticks <= 10000:
+            raise ValueError("max_ticks must be an int in [1, 10000]")
+        if type(interruptible) is not bool:
+            raise ValueError("interruptible must be a bool")
+        if len(self._jobs) >= self.MAX_JOBS:
+            raise OverflowError("too many outstanding jobs")
+
+        self._job_seq += 1
+        job_id = self._job_seq
+        self._jobs[job_id] = _HostJob(
+            job_id, argv, slots, max_ticks, interruptible
+        )
+        self._queued.append(self._jobs[job_id])
+        return job_id
+
+    # ------------------------------------------------------------------
+    # Reconciliation
+    # ------------------------------------------------------------------
+
+    def reconcile(self, now):
+        if self._closed:
+            raise RuntimeError("supervisor is closed")
+        self._validate_tick(now)
+
+        # 1. Observe the supervised service's single-process lifecycle.
+        if self._service_proc is not None:
+            code = self._service_proc.poll()
+            if code is not None:
+                # Any unplanned exit, even exit code 0, enters backoff.
+                self._service_proc = None
+                self._record_service_failure("exit", now)
+
+        # 2. Settle running jobs: natural exits win over own deadlines.
+        for job in list(self._running):
+            code = job.proc.poll()
+            if code is not None:
+                self._finish(job, "exited", code)
+            elif now >= job.deadline:
+                code = _reap_child(job.proc)
+                self._finish(job, "timeout", code)
+
+        # 3. The service starts ahead of any new dispatch when it is due.
+        if self._service_due(now):
+            self._ensure_service_capacity()
+            self._start_service(now)
+
+        # 4. Keep dispatching while any queued job is currently eligible.
+        #    A non-eligible head of queue must not block later jobs.
+        while self._dispatch_one(now):
+            pass
+
+        return self._status()
+
+    def _service_due(self, now):
+        if self._service_proc is not None:
+            return False
+        return self._next_start is None or now >= self._next_start
+
+    def _record_service_failure(self, reason, now):
+        self._last_failure = reason
+        self._next_start = now + self._delay
+        self._delay = min(self._delay * 2, self._cap)
+
+    def _start_service(self, now):
+        # Admission check first: every actual start stays within capacity.
+        if self._used_slots() + self._service_slots > self._total_slots:
+            # Defensive: the admission rules guarantee reclaiming borrowers
+            # always makes room before the service is due again.
+            return
+        try:
+            proc = subprocess.Popen(
+                self._service_argv, stdin=subprocess.DEVNULL
+            )
+        except OSError:
+            self._record_service_failure("start_error", now)
+            return
+        self._service_proc = proc
+        self._next_start = None
+
+    def _used_slots(self):
+        # Every unreaped direct child, including an exited-but-unreaped one,
+        # counts at its launch cost.  All observed exits are reaped by poll(),
+        # so every tracked process is still alive here.
+        total = self._service_slots if self._service_proc is not None else 0
+        for job in self._running:
+            total += job.slots
+        return total
+
+    def _ensure_service_capacity(self):
+        need = self._used_slots() + self._service_slots - self._total_slots
+        if need <= 0:
+            return
+        # Only running, interruptible borrowers may be preempted, most
+        # recently dispatched first.  Reclaiming one at a time stops as soon
+        # as enough room exists, always before the new service process spawns.
+        candidates = [
+            job
+            for job in self._running
+            if job.borrowed and job.interruptible
+        ]
+        candidates.sort(key=lambda job: (job.dispatch_seq, job.job_id))
+        while need > 0 and candidates:
+            job = candidates.pop()
+            code = _reap_child(job.proc)
+            self._finish(job, "reclaimed", code)
+            need -= job.slots
+
+    def _dispatch_one(self, now):
+        for index, job in enumerate(self._queued):
+            if not self._admissible(job, now):
+                continue
+
+            try:
+                proc = subprocess.Popen(
+                    job.argv, stdin=subprocess.DEVNULL
+                )
+            except OSError:
+                # A failed launch never occupies capacity and never blocks
+                # other jobs in the same reconciliation pass.
+                self._queued.pop(index)
+                self._finish(job, "start_error", None)
+                return True
+
+            used = self._used_slots()
+            self._queued.pop(index)
+            job.proc = proc
+            job.start_tick = now
+            job.deadline = now + job.max_ticks
+            # Borrowing status is fixed at launch and never recomputed.
+            job.borrowed = used + job.slots > self._regular_slots
+            self._dispatch_seq += 1
+            job.dispatch_seq = self._dispatch_seq
+            self._running.append(job)
+            return True
+        return False
+
+    def _admissible(self, job, now):
+        job_slots = sum(j.slots for j in self._running)
+        if job_slots + job.slots <= self._regular_slots:
+            # Fits inside the regular diagnostic budget: no borrowing.
+            return True
+        # Borrowing the service's reserve is allowed only while the service
+        # is waiting out a backoff and the machine still has room.
+        if self._service_proc is not None or self._next_start is None:
+            return False
+        used = self._used_slots()
+        if used + job.slots > self._total_slots:
+            return False
+        if not job.interruptible:
+            # A non-interruptible borrower must finish by the restart tick.
+            if now + job.max_ticks > self._next_start:
+                return False
+        return True
+
+    def _finish(self, job, outcome, returncode):
+        job.result = JobResult(outcome, returncode)
+        if job in self._running:
+            self._running.remove(job)
+        # A start_error job was never running and never occupied capacity.
+
+    # ------------------------------------------------------------------
+    # Results, views and lifecycle
+    # ------------------------------------------------------------------
+
+    def take_result(self, job_id):
+        if type(job_id) is not int or job_id <= 0:
+            return None
+        job = self._jobs.get(job_id)
+        if job is None or job.result is None:
+            return None
+        result = job.result
+        del self._jobs[job_id]
+        return result
+
+    def _status(self):
+        return HostStatus(
+            service_pid=(
+                self._service_proc.pid
+                if self._service_proc is not None
+                else None
+            ),
+            service_next_start=self._next_start,
+            service_last_failure=self._last_failure,
+            queued=tuple(job.job_id for job in self._queued),
+            running=tuple(
+                RunningJob(
+                    job.job_id,
+                    job.proc.pid,
+                    job.slots,
+                    job.deadline,
+                )
+                for job in self._running
+            ),
+        )
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._service_proc is not None:
+            _reap_child(self._service_proc)
+            self._service_proc = None
+        for job in list(self._running):
+            _reap_child(job.proc)
+        self._queued.clear()
+        self._running.clear()
+        self._jobs.clear()
+        self._next_start = None
+        self._last_failure = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
