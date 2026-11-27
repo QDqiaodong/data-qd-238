@@ -1362,6 +1362,103 @@ class _HostJob:
         return self.report_limit is not None
 
 
+class BatchResult(NamedTuple):
+    """The once-available terminal outcome of a whole batch.
+
+    ``members`` holds one ordinary two-field :class:`JobResult` per member
+    in submission order; it is ``None`` for ``outcome="prepare_failed"``.
+    """
+
+    outcome: str
+    members: Optional[Tuple[JobResult, ...]]
+
+
+class BatchStatus(NamedTuple):
+    """Read-only reconciliation view of one batch.
+
+    ``pids`` has one entry per member in submission order; a position that
+    has no unreaped process (queued, failed to start, already reaped) is
+    ``None``.  ``retry_at`` is set only while waiting to retry preparation,
+    and ``failure`` carries the most recent preparation failure reason.
+    """
+
+    phase: str
+    pids: Tuple[Optional[int], ...]
+    retry_at: Optional[int]
+    failure: Optional[str]
+
+
+class _BatchMember:
+    __slots__ = (
+        "argv",
+        "slots",
+        "proc",
+        "start_tick",
+        "deadline",
+        "ready_path",
+        "ready_tick",
+        "result",
+    )
+
+    def __init__(self, argv, slots, ready_path):
+        self.argv = argv
+        self.slots = slots
+        self.proc: Optional[subprocess.Popen] = None
+        self.start_tick: Optional[int] = None
+        self.deadline: Optional[int] = None
+        self.ready_path = ready_path
+        # Tick at which a reconcile first confirmed this launch's readiness;
+        # reset for every fresh launch, kept for a retained member.
+        self.ready_tick: Optional[int] = None
+        self.result: Optional[JobResult] = None
+
+
+class _Batch:
+    __slots__ = (
+        "batch_id",
+        "members",
+        "prepare_timeout",
+        "retry_delay",
+        "max_ticks",
+        "phase",
+        "go_path",
+        "round",
+        "round_deadline",
+        "retry_at",
+        "failure",
+        "result",
+        "control_dir",
+    )
+
+    def __init__(
+        self,
+        batch_id,
+        members,
+        prepare_timeout,
+        retry_delay,
+        max_ticks,
+    ):
+        self.batch_id = batch_id
+        self.members = members
+        self.prepare_timeout = prepare_timeout
+        self.retry_delay = retry_delay
+        self.max_ticks = max_ticks
+        self.phase = "queued"
+        # One path shared by every member and every preparation round of
+        # this batch, never by another batch.
+        self.go_path: Optional[str] = None
+        self.round = 0
+        self.round_deadline: Optional[int] = None
+        self.retry_at: Optional[int] = None
+        self.failure: Optional[str] = None
+        self.result: Optional[BatchResult] = None
+        self.control_dir: Optional[str] = None
+
+    @property
+    def total_slots(self):
+        return sum(member.slots for member in self.members)
+
+
 class HostSupervisor:
     """Supervise one persistent service while admitting one-off jobs.
 
@@ -1374,6 +1471,11 @@ class HostSupervisor:
     """
 
     MAX_JOBS = 64
+    # On a failed first preparation round, keep members that are still
+    # alive and were confirmed ready before that round's deadline, so the
+    # retry only has to prepare the missing ones.  A subclass may set this
+    # to False to reap every member instead and give the machine back.
+    KEEP_READY_ON_FAILURE = True
 
     def __init__(
         self,
@@ -1424,6 +1526,11 @@ class HostSupervisor:
         self._jobs: Dict[int, _HostJob] = {}
         self._queued: List[_HostJob] = []
         self._running: List[_HostJob] = []
+        self._batches: Dict[int, _Batch] = {}
+        self._active_batch: Optional[_Batch] = None
+        # One submission-order queue and one never-reused ID sequence are
+        # shared by ordinary jobs and batches.
+        self._queue: List[object] = []
         self._job_seq = 0
         self._dispatch_seq = 0
         self._last_tick: Optional[int] = None
@@ -1481,7 +1588,7 @@ class HostSupervisor:
             raise ValueError(
                 "report_discardable is only allowed for capturing jobs"
             )
-        if len(self._jobs) >= self.MAX_JOBS:
+        if len(self._jobs) + self._batch_member_records() >= self.MAX_JOBS:
             raise OverflowError("too many outstanding jobs")
 
         self._job_seq += 1
@@ -1496,7 +1603,79 @@ class HostSupervisor:
             report_discardable=report_discardable,
         )
         self._queued.append(self._jobs[job_id])
+        self._queue.append(self._jobs[job_id])
         return job_id
+
+    def submit_batch(
+        self,
+        members,
+        *,
+        prepare_timeout,
+        retry_delay,
+        max_ticks,
+    ):
+        """Enqueue one batch of coordinated diagnostics and return its id.
+
+        ``members`` is a tuple of 2 to 8 ``(argv, slots)`` pairs in result
+        order.  Every member is launched with its own
+        ``SUPERVISOR_BATCH_READY`` path and the batch-wide
+        ``SUPERVISOR_BATCH_GO`` path; only one shared GO signal is ever
+        created, once all members are confirmed ready in the same
+        reconciliation.  Batch and ordinary job ids share one never-reused
+        sequence; members have no individually claimable id.
+        """
+        if self._closed:
+            raise RuntimeError("supervisor is closed")
+        if type(members) is not tuple or not 2 <= len(members) <= 8:
+            raise ValueError(
+                "members must be a tuple of 2 to 8 (argv, slots) pairs"
+            )
+        checked = []
+        total_slots = 0
+        for member in members:
+            if type(member) is not tuple or len(member) != 2:
+                raise ValueError("each member must be an (argv, slots) pair")
+            argv, slots = member
+            _validate_host_argv(argv)
+            if type(slots) is not int or not 1 <= slots <= self._total_slots:
+                raise ValueError(
+                    "member slots must be an int in [1, total_slots]"
+                )
+            total_slots += slots
+            checked.append((argv, slots))
+        for name, value in (
+            ("prepare_timeout", prepare_timeout),
+            ("retry_delay", retry_delay),
+            ("max_ticks", max_ticks),
+        ):
+            if type(value) is not int or not 1 <= value <= 10000:
+                raise ValueError(
+                    "%s must be an int in [1, 10000]" % name
+                )
+        if total_slots > self._regular_slots:
+            raise ValueError(
+                "batch slots must fit the regular diagnostic budget"
+            )
+        if len(self._jobs) + self._batch_member_records() + len(checked) > (
+            self.MAX_JOBS
+        ):
+            raise OverflowError("too many outstanding jobs")
+
+        self._job_seq += 1
+        batch_id = self._job_seq
+        batch_members = [
+            _BatchMember(argv, slots, None) for argv, slots in checked
+        ]
+        batch = _Batch(
+            batch_id,
+            batch_members,
+            prepare_timeout,
+            retry_delay,
+            max_ticks,
+        )
+        self._batches[batch_id] = batch
+        self._queue.append(batch)
+        return batch_id
 
     # ------------------------------------------------------------------
     # Reconciliation
@@ -1520,7 +1699,8 @@ class HostSupervisor:
                 self._service_proc = None
                 self._record_service_failure("exit", now)
 
-        # 2. Settle running jobs: natural exits win over own deadlines.
+        # 2. Settle running jobs and released batch members: natural exits
+        #    win over their own deadlines.
         for job in list(self._running):
             code = job.proc.poll()
             if code is not None:
@@ -1528,14 +1708,17 @@ class HostSupervisor:
             elif now >= job.deadline:
                 code = _reap_child(job.proc)
                 self._finish(job, "timeout", code)
+        self._settle_batch_members(now)
 
         # 3. The service starts ahead of any new dispatch when it is due.
         if self._service_due(now):
             self._ensure_service_capacity()
             self._start_service(now)
 
-        # 4. Keep dispatching while any queued job is currently eligible.
-        #    A non-eligible head of queue must not block later jobs.
+        # 4. Keep dispatching batch preparation rounds and ordinary jobs in
+        #    one submission-order pass, so any work still eligible on this
+        #    tick starts now.  A head that is not eligible blocks nothing
+        #    behind it.
         while self._dispatch_one(now):
             pass
 
@@ -1570,11 +1753,31 @@ class HostSupervisor:
     def _used_slots(self):
         # Every unreaped direct child, including an exited-but-unreaped one,
         # counts at its launch cost.  All observed exits are reaped by poll(),
-        # so every tracked process is still alive here.
+        # so every tracked process is still alive here.  Batch members count
+        # from their actual spawn until they are reaped, whether they are
+        # preparing, waiting to retry or already released.
         total = self._service_slots if self._service_proc is not None else 0
         for job in self._running:
             total += job.slots
+        for batch in self._batches.values():
+            for member in batch.members:
+                if member.proc is not None:
+                    total += member.slots
         return total
+
+    def _diagnostic_slots(self):
+        # Slots held by every started, unreaped diagnostic process: ordinary
+        # jobs and batch members alike.  The service's own reserved slots are
+        # not part of the regular diagnostic budget.
+        total = sum(job.slots for job in self._running)
+        for batch in self._batches.values():
+            total += self._batch_process_slots(batch)
+        return total
+
+    def _batch_process_slots(self, batch):
+        return sum(
+            member.slots for member in batch.members if member.proc is not None
+        )
 
     def _ensure_service_capacity(self):
         need = self._used_slots() + self._service_slots - self._total_slots
@@ -1596,7 +1799,21 @@ class HostSupervisor:
             need -= job.slots
 
     def _dispatch_one(self, now):
-        for index, job in enumerate(self._queued):
+        """Start at most one eligible record, in queue submission order.
+
+        Jobs and batches share one queue.  A record that cannot start now
+        blocks nothing later; the whole loop keeps going until no record is
+        currently eligible.
+        """
+        for record in self._queue:
+            if isinstance(record, _Batch):
+                if not self._batch_can_start(record, now):
+                    continue
+                if self._start_batch_round(record, now):
+                    return True
+                continue
+
+            job = record
             if not self._admissible(job, now):
                 continue
 
@@ -1625,7 +1842,7 @@ class HostSupervisor:
                 # A failed launch never occupies capacity and never blocks
                 # other jobs in the same reconciliation pass.  Any bytes
                 # evicted on its behalf stay discarded and are not restored.
-                self._queued.pop(index)
+                self._remove_from_queues(job)
                 self._finish(job, "start_error", None)
                 return True
 
@@ -1635,7 +1852,7 @@ class HostSupervisor:
                 job.capture = _ReportCapture(job.report_limit)
 
             used = self._used_slots()
-            self._queued.pop(index)
+            self._remove_from_queues(job)
             job.proc = proc
             job.start_tick = now
             job.deadline = now + job.max_ticks
@@ -1647,8 +1864,17 @@ class HostSupervisor:
             return True
         return False
 
+    def _remove_from_queues(self, record):
+        if record in self._queued:
+            self._queued.remove(record)
+        if record in self._queue:
+            self._queue.remove(record)
+
     def _admissible(self, job, now):
-        job_slots = sum(j.slots for j in self._running)
+        # Batch members occupy the regular diagnostic budget while they are
+        # preparing, waiting to retry or released, so an ordinary job must
+        # count them exactly like other running jobs.
+        job_slots = self._diagnostic_slots()
         if job_slots + job.slots <= self._regular_slots:
             # Fits inside the regular diagnostic budget: no borrowing.
             return True
@@ -1664,6 +1890,322 @@ class HostSupervisor:
             if now + job.max_ticks > self._next_start:
                 return False
         return True
+
+    # ------------------------------------------------------------------
+    # Batched diagnostics: prepare together, then release together
+    # ------------------------------------------------------------------
+
+    def _batch_member_records(self):
+        # A batch occupies one record per member from submission until its
+        # result record is taken, matching the ordinary 64-record cap.
+        return sum(len(batch.members) for batch in self._batches.values())
+
+    def _batch_can_start(self, batch, now):
+        """Whether this batch may begin (or continue) a preparation round.
+
+        Only a queued batch, or a retry-wait batch whose retry tick has
+        arrived, may begin a round.  At most one batch is preparing or
+        waiting to retry at a time; already-released batches do not count.
+        The whole round must fit into the regular diagnostic budget at once:
+        every started and unreaped diagnostic process (retained members and
+        ordinary borrowers included) plus the members still missing.  It is
+        never allowed to hold half a round now and wait for an ordinary job
+        to free a slot.
+        """
+        if batch.phase not in ("queued", "retry_wait"):
+            return False
+        if batch.phase == "retry_wait" and now < batch.retry_at:
+            return False
+        if (
+            self._active_batch is not None
+            and self._active_batch is not batch
+            and self._active_batch.phase in ("preparing", "retry_wait")
+        ):
+            return False
+        retained = self._batch_process_slots(batch)
+        missing = batch.total_slots - retained
+        # Retained members keep holding their real slots, so the whole round
+        # after this launch is what must fit: every diagnostic process
+        # already started (retained members included) plus the missing ones.
+        return self._diagnostic_slots() + missing <= self._regular_slots
+
+    def _make_control_paths(self, batch):
+        """Create this batch's private control directory and paths.
+
+        The directory is created once per batch, so ``SUPERVISOR_BATCH_GO``
+        is a single never-before-used path shared by every member and every
+        preparation round of this batch and never by another batch.  Each
+        member launch gets a fresh readiness path that must not already
+        exist, so an old process's readiness signal can never be mistaken
+        for its replacement's.
+        """
+        if batch.control_dir is None:
+            batch.control_dir = tempfile.mkdtemp(
+                prefix="host-supervisor-batch-%d-" % batch.batch_id
+            )
+            batch.go_path = os.path.join(batch.control_dir, "go")
+        return batch.control_dir
+
+    def _fresh_ready_path(self, batch, index):
+        path = os.path.join(
+            batch.control_dir, "ready-%d-%d" % (batch.round, index)
+        )
+        if os.path.lexists(path):
+            raise OSError("batch readiness path already exists")
+        return path
+
+    def _start_batch_round(self, batch, now):
+        """Spawn every member that is not already prepared for one round."""
+        self._active_batch = batch
+        batch.round += 1
+        batch.phase = "preparing"
+        batch.retry_at = None
+        batch.round_deadline = now + batch.prepare_timeout
+
+        try:
+            self._make_control_paths(batch)
+        except OSError:
+            # Fail before anything is launched: no member may be released.
+            batch.failure = "prepare_io_error"
+            self._fail_batch_round(batch, now, keep_ready=False)
+            return True
+
+        failure = None
+        for index, member in enumerate(batch.members):
+            if member.proc is not None:
+                # Kept from the first round: it is alive, was confirmed
+                # ready before the previous deadline and was never released.
+                # It keeps its old readiness file and its rank in the batch.
+                continue
+            try:
+                ready_path = self._fresh_ready_path(batch, index)
+            except OSError:
+                failure = "prepare_io_error"
+                break
+            env = dict(os.environ)
+            env["SUPERVISOR_BATCH_READY"] = ready_path
+            env["SUPERVISOR_BATCH_GO"] = batch.go_path
+            try:
+                proc = subprocess.Popen(
+                    member.argv, stdin=subprocess.DEVNULL, env=env
+                )
+            except OSError:
+                failure = "start_error"
+                break
+            member.proc = proc
+            member.start_tick = now
+            member.deadline = None
+            member.ready_path = ready_path
+            member.ready_tick = None
+            member.result = None
+
+        if failure is not None:
+            # The failure is observed now, so the retry clock and the reap
+            # both belong to this reconciliation.  At this tick no member
+            # has been confirmed ready yet, so nothing can be retained.
+            batch.failure = failure
+            self._fail_batch_round(batch, now, keep_ready=True)
+        return True
+
+    def _settle_batch_members(self, now):
+        """Advance every non-terminal batch by one reconciliation."""
+        for batch in list(self._batches.values()):
+            if batch.phase == "preparing":
+                self._reconcile_preparing(batch, now)
+            elif batch.phase == "retry_wait":
+                self._reconcile_retrying(batch)
+            elif batch.phase == "running":
+                self._reconcile_released(batch, now)
+
+    def _reconcile_preparing(self, batch, now):
+        early_exit = False
+        for member in batch.members:
+            if member.proc is None:
+                continue
+            if member.proc.poll() is not None:
+                early_exit = True
+            elif (
+                member.ready_tick is None
+                and member.ready_path is not None
+                and os.path.exists(member.ready_path)
+            ):
+                # Record when readiness was first confirmed.  Only readiness
+                # seen strictly before the round deadline may be released or
+                # retained.
+                member.ready_tick = now
+
+        if early_exit:
+            # An exit observed on the same tick as the deadline wins, and an
+            # alive, already-confirmed member may be retained.
+            batch.failure = "early_exit"
+            self._fail_batch_round(batch, now, keep_ready=True)
+            return
+        if now >= batch.round_deadline:
+            # Being first confirmed complete on the deadline tick is too
+            # late: the round fails, and no member can be retained.
+            batch.failure = "ready_timeout"
+            self._fail_batch_round(batch, now, keep_ready=False)
+            return
+        if all(
+            self._member_ready(member) and member.proc.poll() is None
+            for member in batch.members
+        ):
+            self._release_batch(batch, now)
+
+    def _reconcile_retrying(self, batch):
+        # A retained member that exits during the wait stops holding a real
+        # slot; the next round simply prepares it again.  This does not spend
+        # the retry: the round count only advances when a round starts.
+        for member in batch.members:
+            if member.proc is not None and member.proc.poll() is not None:
+                self._reap_member(member)
+
+    @staticmethod
+    def _member_ready(member):
+        # A member is ready only while its launch is alive (exit is checked
+        # by the caller) and its readiness file exists.
+        return (
+            member.proc is not None
+            and member.proc.poll() is None
+            and member.ready_path is not None
+            and os.path.exists(member.ready_path)
+        )
+
+    def _fail_batch_round(self, batch, now, keep_ready):
+        """Tear down a failed round and decide on retry versus settlement.
+
+        ``keep_ready`` is honoured only for the first round: members that
+        are still alive, were confirmed ready before this round's deadline
+        and were never released may keep holding their real slots while the
+        batch waits to retry.  Every other member is reaped in this same
+        reconciliation.  Retrying is never a third round.
+        """
+        keep = (
+            keep_ready
+            and batch.round == 1
+            and self.KEEP_READY_ON_FAILURE
+        )
+        deadline = batch.round_deadline
+        for member in batch.members:
+            if member.proc is None:
+                continue
+            if (
+                keep
+                and member.proc.poll() is None
+                and member.ready_tick is not None
+                and deadline is not None
+                and member.ready_tick < deadline
+            ):
+                # Alive and confirmed ready before the round's deadline;
+                # it keeps holding its real slot and its readiness signal.
+                continue
+            self._reap_member(member)
+
+        if batch.round >= 2:
+            self._settle_prepare_failed(batch)
+            return
+
+        batch.phase = "retry_wait"
+        batch.retry_at = now + batch.retry_delay
+        batch.round_deadline = None
+        # Still the one batch occupying the prepare/retry slot.
+        self._active_batch = batch
+
+    def _reap_member(self, member):
+        if member.proc is None:
+            return
+        _reap_child(member.proc)
+        self._discard_ready_path(member)
+        member.proc = None
+        member.start_tick = None
+        member.deadline = None
+        member.ready_path = None
+        member.ready_tick = None
+        member.result = None
+
+    @staticmethod
+    def _discard_ready_path(member):
+        if member.ready_path is None:
+            return
+        try:
+            os.unlink(member.ready_path)
+        except OSError:
+            pass
+
+    def _release_batch(self, batch, now):
+        """Publish the single GO signal that releases the whole batch."""
+        try:
+            if batch.go_path is None:
+                raise OSError("no batch control directory")
+            with open(batch.go_path, "wb"):
+                pass
+        except OSError:
+            batch.failure = "prepare_io_error"
+            self._fail_batch_round(batch, now, keep_ready=False)
+            return
+
+        batch.phase = "running"
+        batch.round_deadline = None
+        batch.retry_at = None
+        self._remove_from_queues(batch)
+        for member in batch.members:
+            # The diagnostic run time starts for every member at the one
+            # unified release, not at that member's own launch.
+            member.start_tick = now
+            member.deadline = now + batch.max_ticks
+            member.result = None
+        self._active_batch = None
+
+    def _reconcile_released(self, batch, now):
+        for member in batch.members:
+            if member.proc is None or member.result is not None:
+                continue
+            code = member.proc.poll()
+            if code is not None:
+                # Natural exit wins over the member's own deadline.
+                member.result = JobResult("exited", code)
+                self._discard_ready_path(member)
+                member.proc = None
+            elif now >= member.deadline:
+                code = _reap_child(member.proc)
+                member.result = JobResult("timeout", code)
+                self._discard_ready_path(member)
+                member.proc = None
+        if all(member.result is not None for member in batch.members):
+            self._settle_finished(batch)
+
+    def _settle_finished(self, batch):
+        batch.phase = "done"
+        self._remove_from_queues(batch)
+        if self._active_batch is batch:
+            self._active_batch = None
+        batch.result = BatchResult(
+            "finished",
+            tuple(member.result for member in batch.members),
+        )
+        self._cleanup_control_files(batch)
+
+    def _settle_prepare_failed(self, batch):
+        batch.phase = "done"
+        self._remove_from_queues(batch)
+        if self._active_batch is batch:
+            self._active_batch = None
+        batch.result = BatchResult("prepare_failed", None)
+        self._cleanup_control_files(batch)
+
+    def _cleanup_control_files(self, batch):
+        if batch.control_dir is None:
+            return
+        for member in batch.members:
+            self._discard_ready_path(member)
+        try:
+            if batch.go_path is not None:
+                os.unlink(batch.go_path)
+        except OSError:
+            pass
+        shutil.rmtree(batch.control_dir, ignore_errors=True)
+        batch.control_dir = None
+        batch.go_path = None
 
     # ------------------------------------------------------------------
     # Report budget accounting
@@ -1797,6 +2339,44 @@ class HostSupervisor:
         del self._jobs[job_id]
         return result
 
+    def batch_status(self, batch_id):
+        """Return a read-only view of a live batch, or ``None``.
+
+        Unknown batches, batches whose result has already been taken and
+        ordinary job IDs all read as ``None``.  A ``done`` batch remains
+        visible until its result is taken.
+        """
+        if type(batch_id) is not int or batch_id <= 0:
+            return None
+        batch = self._batches.get(batch_id)
+        if batch is None:
+            return None
+        return BatchStatus(
+            phase=batch.phase,
+            pids=tuple(
+                member.proc.pid if member.proc is not None else None
+                for member in batch.members
+            ),
+            retry_at=batch.retry_at if batch.phase == "retry_wait" else None,
+            failure=batch.failure,
+        )
+
+    def take_batch_result(self, batch_id):
+        """Take a batch's terminal result exactly once.
+
+        Non-terminal, unknown and already-taken batches return ``None``.
+        Taking the result removes the batch record and releases its
+        per-member record budget; it never starts new work.
+        """
+        if type(batch_id) is not int or batch_id <= 0:
+            return None
+        batch = self._batches.get(batch_id)
+        if batch is None or batch.result is None:
+            return None
+        result = batch.result
+        del self._batches[batch_id]
+        return result
+
     def _status(self):
         return HostStatus(
             service_pid=(
@@ -1806,7 +2386,11 @@ class HostSupervisor:
             ),
             service_next_start=self._next_start,
             service_last_failure=self._last_failure,
-            queued=tuple(job.job_id for job in self._queued),
+            queued=tuple(
+                record.job_id
+                for record in self._queue
+                if isinstance(record, _HostJob)
+            ),
             running=tuple(
                 RunningJob(
                     job.job_id,
@@ -1833,9 +2417,19 @@ class HostSupervisor:
                 job.capture.settle(job.proc)
                 job.capture = None
                 self._close_capture_pipes(job.proc)
+        for batch in self._batches.values():
+            for member in batch.members:
+                if member.proc is not None:
+                    _reap_child(member.proc)
+                    member.proc = None
+                self._discard_ready_path(member)
+            self._cleanup_control_files(batch)
         self._queued.clear()
+        self._queue.clear()
         self._running.clear()
         self._jobs.clear()
+        self._batches.clear()
+        self._active_batch = None
         self._next_start = None
         self._last_failure = None
 

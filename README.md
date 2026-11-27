@@ -163,3 +163,88 @@ with HostSupervisor(service, total_slots=5, service_slots=2,
 或同 tick 轮询 `reconcile` 作为同步条件（包括远超管道容量的双流写入），不靠
 固定睡眠猜测进程状态；`demo_host_reports.py` 是可直接运行的简短用法。
 
+
+## 成组诊断的统一放行
+
+`HostSupervisor` 支持把多个探针作为一批诊断提交，让它们先各自就位，再在同一
+时刻开始采样。`submit_batch(members, *, prepare_timeout, retry_delay,
+max_ticks)` 只入队，返回一个与普通作业共用、监督器内不复用的正整数批 ID。
+`members` 是按结果顺序排列的 2–8 个 `(argv, slots)`；argv 与整数校验口径
+同 `submit`，`prepare_timeout`、`retry_delay`、`max_ticks` 均为 1–10,000
+的 tick。整批 slots 超出常规诊断额度即抛 `ValueError`；非法提交不消耗 ID。
+批从入队到结果被取走一直按成员个数计入原有的 64 项记录上限，超出时整批拒绝
+并抛 `OverflowError`。成员没有可单独领取的 ID。
+
+### 子进程协议
+
+成员是配合此协议的可信直接子进程，argv 原样启动，不经 shell。每次启动通过
+环境变量给成员：
+
+- `SUPERVISOR_BATCH_READY`：本次启动专用、初始不存在的绝对路径。成员完成
+  准备后创建该空文件。
+- `SUPERVISOR_BATCH_GO`：同一批所有成员、所有准备重试共用的路径，不与其他批
+  共用。成员等待该文件出现后才开始真正诊断。
+
+监督器只在**同一次调和**确认所有成员都已就位且都未观察到退出时，才创建这一份
+GO 信号；不存在逐个成员先后放行的状态。后一个路径在每个成员每次启动时都是
+新的，旧进程的就位信号不能给替代进程使用。控制文件由监督器管理，批结清或关闭
+时清理，不用于传递诊断数据。
+
+### 状态、结果与准入
+
+- `batch_status(batch_id)` 返回只读视图，含 `phase`（`queued`、`preparing`、
+  `retry_wait`、`running`、`done`）、按成员顺序的 `pids`（当前没有未回收
+  进程的位置为 `None`）、仅重试等待期有值的 `retry_at`，以及最近一次准备失败的
+  `failure`。未知或已领取返回 `None`。
+- `take_batch_result(batch_id)` 一次性取走结果：整批在放行后全部结清为
+  `outcome="finished"`，`members` 是按提交顺序的普通两字段 `JobResult`
+  元组；两轮准备都失败为 `outcome="prepare_failed", members=None`（失败原因
+  在领取前仍可从批状态读到）。非终态、未知或已取走返回 `None`。普通
+  `take_result` 不领取批，批也不请求标准流证据。
+- 批只使用常规诊断额度，不能借用服务预留；只有所有缺失成员（第一轮后保活的
+  成员已占住自己的额度）在常规额度中都放得下，才整轮开始准备，绝不先占一半再
+  等别人腾位。计入已启动且未回收的所有诊断进程，包括准备中、等待重试、已放行
+  的成员与普通借用者，真实回收前都不算空位。普通作业原有借用与证据规则不变，
+  但同样把这些批成员计入进程占用。服务到期仍优先重启；批不参与借用，也不会因
+  服务重启被抢占。
+- 同一时间最多一批处于准备或等待重试；已放行的批不受此限。普通作业与能开始
+  准备的批按提交顺序竞争空位，不能开始准备的批不挡后面的普通作业，同一次调和
+  继续处理仍能启动的工作；重试未到 tick 或整轮额度不足时不尝试启动。
+
+### 失败、重试与时限
+
+每轮准备时限从实际开始该轮的 tick 起算；到期限 tick 才首次确认齐备已太迟。
+任一成员无法启动、放行前被观察到退出、或到期仍未放行，整轮失败，分别记
+`start_error`、`early_exit`、`ready_timeout`（同次既观察到退出又到期时优先记
+退出）。控制文件的建立或发布 I/O 失败记 `prepare_io_error`，同样不得放行。
+第一轮失败后，下一轮最早在观察失败的 tick 加 `retry_delay` 时开始；此时可以
+保留仍活着、已在本轮期限前被调和确认就位且未放行的成员（默认如此，子类设
+`KEEP_READY_ON_FAILURE = False` 则全部回收），其余成员必须在这次调和回收；
+`ready_timeout` 失败一律全部回收。
+保活成员在等待期继续真实占位，自行退出则回收并在下轮重新准备，不额外消耗重试
+次数。第二轮失败必须实际回收剩余成员并结清，不做第三轮。
+
+真正放行才开始计算所有成员的 `max_ticks`；排队、准备与退避都不计入运行时间。
+此后各成员独立按普通作业的退出与超时规则结算（同次自然退出优先），一个成员
+退出不会触发新一轮准备或杀掉其他成员。关闭时回收所有准备中、等待重试或已放行
+的直接子进程，取消等待并清理控制文件与批记录。
+
+```python
+with HostSupervisor(service, total_slots=5, service_slots=2) as sup:
+    sup.reconcile(0)
+    batch = sup.submit_batch(
+        ((producer_argv, 1), (consumer_argv, 1)),
+        prepare_timeout=5,
+        retry_delay=2,
+        max_ticks=4,
+    )
+    sup.reconcile(1)
+    sup.batch_status(batch)          # 观察 preparing / retry_wait / running
+    ...
+    result = sup.take_batch_result(batch)
+    # result.outcome == "finished"；result.members 按提交顺序
+```
+
+测试见 `test_host_batches.py`，全部使用真实子进程、显式 tick 与成员自己产生的
+标记文件同步（含 `/proc` 僵尸核对），不靠固定睡眠猜测进程状态；
+`demo_host_batch.py` 是可直接运行的简短用法。
