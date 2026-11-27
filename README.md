@@ -115,3 +115,51 @@ with HostSupervisor(service, total_slots=5, service_slots=2,
 同 tick 轮询 `reconcile` 或 `/proc` 僵尸状态同步，不使用固定睡眠猜测状态；
 `demo_host.py` 是可直接运行的简短用法。
 
+## 诊断标准流证据的有限采集
+
+`HostSupervisor(..., report_budget=None)` 可选开启证据预算：`report_budget`
+为 `None` 或 1 至 1,048,576 之间的整数字节数。`submit(..., report_limit=None,
+report_discardable=False)` 中指定 `report_limit`（1 至预算之间的整数）即表示
+采集该作业的 stdout 与 stderr；整数参数不接受布尔值，`report_discardable`
+必须为布尔值且只允许用于采集作业，非法参数抛 `ValueError` 且不改变队列或
+作业 ID。未请求采集的作业保持原有标准流行为与原样的两字段 `JobResult`；
+常驻服务本身从不采集。仍共用 64 项记录上限。
+
+- 采集作业的 `take_result` 仍只交付一次，在 `outcome`、`returncode` 之外
+  另有 `report_state`、`stdout`、`stderr`。两条流按各自写入顺序返回原始
+  `bytes`（不解码、不保证跨流顺序）。`"complete"` 时给出两个流的完整字节，
+  空流为 `b""`；`"overflow"`（总量超上限，不交出截断前缀）、`"capture_error"`
+  （采集 I/O 失败）、`"not_started"`（进程本身未能启动）、`"evicted"`
+  （证据被允许丢弃）四种状态下两个流均为 `None`。无终态、ID 未知或结果已
+  取走仍返回 `None`。
+- 两条流在每次 `reconcile` 开头都做非阻塞排空，即使调用方暂不 `take_result`、
+  即使已经超限，也不会因管道写满卡住诊断，更不会因此杀进程或改写退出码与
+  结束原因。子进程退出后先把两条流结清到 EOF 才发布结果，绝不把退出但未
+  采完的内容提前当作完整证据。仅允许操作系统管道与固定大小读块的临时空间，
+  不转存文件、不做无界缓冲。
+- 额度记账：在跑的采集作业从启动到回收并结清两条流，按整个 `report_limit`
+  预留；终态且证据完整、尚未取走的作业只占实际字节数；其他终态不占。
+  预留与已保留的完整证据之和不得超过预算，预留内的字节不重复计费。取走
+  结果即释放占用，但不会当场启动另一个作业。
+- 进程准入已通过、仅证据额度不足时，可整份丢弃**明确允许丢弃**的、已结清的
+  完整证据后再派发；本来就有足够空间时不得丢弃，可放弃字节不足以腾位时也
+  不丢弃，运行中的作业与必须保留的证据绝不动。被证据额度挡住的作业不会
+  阻塞后面同时满足两种额度的作业，当次调和持续派发到没有可直接启动者。
+  服务到期仍按原规则当次调和重启，进程上限、退避、借用与回收资格不变。
+- `close()` 实际回收所有直接子进程，并释放全部采集管道与未取走数据；
+  关闭不悬挂、不泄漏预留或子进程。
+
+```python
+with HostSupervisor(service, total_slots=5, service_slots=2,
+                    report_budget=256) as sup:
+    sup.reconcile(0)
+    job = sup.submit(diag, slots=1, max_ticks=10, report_limit=128)
+    ...
+    result = sup.take_result(job)
+    # result.report_state == "complete"; result.stdout/result.stderr 是 bytes
+```
+
+测试见 `test_host_reports.py`，使用真实子进程、以子进程自己写出的标记文件
+或同 tick 轮询 `reconcile` 作为同步条件（包括远超管道容量的双流写入），不靠
+固定睡眠猜测进程状态；`demo_host_reports.py` 是可直接运行的简短用法。
+

@@ -2,10 +2,22 @@
 
 from dataclasses import dataclass
 import os
+import selectors
 import shutil
 import subprocess
 import tempfile
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+
+# Upper bound for a single report budget and per-job report limit.
+MAX_REPORT_BUDGET = 1 << 20
+# Fixed, bounded read size for draining captured pipes.  Together with the
+# operating system's own pipe buffers this is the only temporary space a
+# capture may use; nothing is spooled to a file or an unbounded buffer.
+_REPORT_READ_CHUNK = 65536
+# Safety bound when settling the pipes of an already-reaped child.  With
+# close_fds=True the child alone held the write ends, so EOF is immediate
+# once the kernel pipe buffer has drained; the timeout only guards surprises.
+_REPORT_SETTLE_TIMEOUT = 5.0
 
 
 @dataclass(frozen=True)
@@ -1165,10 +1177,18 @@ class HostStatus(NamedTuple):
 
 
 class JobResult(NamedTuple):
-    """The once-available terminal outcome of a diagnostic job."""
+    """The once-available terminal outcome of a diagnostic job.
+
+    Jobs without report capture keep their original two-field shape.
+    Capturing jobs additionally carry ``report_state`` and the two raw
+    byte streams (each ``None`` unless the state is ``"complete"``).
+    """
 
     outcome: str
     returncode: Optional[int]
+    report_state: Optional[str] = None
+    stdout: Optional[bytes] = None
+    stderr: Optional[bytes] = None
 
 
 def _validate_host_argv(argv):
@@ -1200,6 +1220,100 @@ def _reap_child(proc):
     return proc.returncode
 
 
+class _ReportCapture:
+    """Bounded, non-blocking capture of one job's two standard streams.
+
+    Both file descriptors are drained on every reconciliation, regardless
+    of whether the caller is also taking results, so a diagnostic that
+    writes more than a pipe can hold never blocks.  Bytes are retained only
+    while the combined size stays at or below the job's limit; once the
+    total exceeds the limit the whole report is marked ``overflow`` and no
+    further evidence is buffered (the pipes are still drained).
+    """
+
+    __slots__ = ("limit", "out_buf", "err_buf", "total", "overflow", "io_error")
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.out_buf = bytearray()
+        self.err_buf = bytearray()
+        self.total = 0
+        self.overflow = False
+        self.io_error = False
+
+    def _absorb(self, buf, data):
+        room = self.limit - self.total
+        if room > 0:
+            buf.extend(data[:room])
+        self.total += len(data)
+        if self.total > self.limit:
+            # A truncated prefix must never be handed out as complete
+            # evidence: discard the retained bytes for this report.
+            self.overflow = True
+            self.out_buf = bytearray()
+            self.err_buf = bytearray()
+
+    def drain_fd(self, fd, buf):
+        """Read every byte currently available on one non-blocking fd."""
+        while True:
+            try:
+                data = os.read(fd, _REPORT_READ_CHUNK)
+            except BlockingIOError:
+                return
+            except OSError:
+                self.io_error = True
+                return
+            if not data:
+                return
+            self._absorb(buf, data)
+
+    def drain(self, stdout_fd, stderr_fd):
+        self.drain_fd(stdout_fd, self.out_buf)
+        self.drain_fd(stderr_fd, self.err_buf)
+
+    def settle(self, proc):
+        """Drain both streams to EOF after the child has been reaped."""
+        selector = selectors.DefaultSelector()
+        fds = (proc.stdout.fileno(), proc.stderr.fileno())
+        for fd in fds:
+            selector.register(fd, selectors.EVENT_READ)
+        try:
+            open_fds = set(fds)
+            while open_fds:
+                events = selector.select(timeout=_REPORT_SETTLE_TIMEOUT)
+                if not events:
+                    # select timed out with no readable fd: never leave a
+                    # reconcile waiting forever on a wedged descriptor.
+                    self.io_error = True
+                    break
+                for key, _ in events:
+                    fd = key.fd
+                    try:
+                        data = os.read(fd, _REPORT_READ_CHUNK)
+                    except OSError:
+                        self.io_error = True
+                        selector.unregister(fd)
+                        open_fds.discard(fd)
+                        continue
+                    if not data:
+                        selector.unregister(fd)
+                        open_fds.discard(fd)
+                        continue
+                    self._absorb(
+                        self.out_buf if fd == fds[0] else self.err_buf, data
+                    )
+        finally:
+            selector.close()
+
+    def finalize(self):
+        """Return the (state, stdout, stderr) triple for a finished job."""
+        if self.io_error:
+            return "capture_error", None, None
+        if self.overflow:
+            return "overflow", None, None
+        return "complete", bytes(self.out_buf), bytes(self.err_buf)
+
+
 class _HostJob:
     __slots__ = (
         "job_id",
@@ -1213,9 +1327,21 @@ class _HostJob:
         "borrowed",
         "dispatch_seq",
         "result",
+        "report_limit",
+        "report_discardable",
+        "capture",
     )
 
-    def __init__(self, job_id, argv, slots, max_ticks, interruptible):
+    def __init__(
+        self,
+        job_id,
+        argv,
+        slots,
+        max_ticks,
+        interruptible,
+        report_limit=None,
+        report_discardable=False,
+    ):
         self.job_id = job_id
         self.argv = argv
         self.slots = slots
@@ -1227,6 +1353,13 @@ class _HostJob:
         self.borrowed = False
         self.dispatch_seq: Optional[int] = None
         self.result: Optional[JobResult] = None
+        self.report_limit = report_limit
+        self.report_discardable = report_discardable
+        self.capture: Optional[_ReportCapture] = None
+
+    @property
+    def captures(self):
+        return self.report_limit is not None
 
 
 class HostSupervisor:
@@ -1250,6 +1383,7 @@ class HostSupervisor:
         service_slots,
         delay=2,
         max_delay=8,
+        report_budget=None,
     ):
         _validate_host_argv(service_argv)
         if type(total_slots) is not int or not 2 <= total_slots <= 16:
@@ -1267,12 +1401,20 @@ class HostSupervisor:
             or not 1 <= delay <= max_delay
         ):
             raise ValueError("invalid restart delay")
+        if report_budget is not None and (
+            type(report_budget) is not int
+            or not 1 <= report_budget <= MAX_REPORT_BUDGET
+        ):
+            raise ValueError(
+                "report_budget must be an int in [1, 1048576] or None"
+            )
 
         self._service_argv = service_argv
         self._total_slots = total_slots
         self._service_slots = service_slots
         self._regular_slots = total_slots - service_slots
         self._base, self._cap = delay, max_delay
+        self._report_budget = report_budget
 
         self._service_proc: Optional[subprocess.Popen] = None
         self._delay = delay
@@ -1300,7 +1442,16 @@ class HostSupervisor:
             raise ValueError("ticks must be nonnegative and monotone")
         self._last_tick = now
 
-    def submit(self, argv, *, slots, max_ticks, interruptible=False):
+    def submit(
+        self,
+        argv,
+        *,
+        slots,
+        max_ticks,
+        interruptible=False,
+        report_limit=None,
+        report_discardable=False,
+    ):
         if self._closed:
             raise RuntimeError("supervisor is closed")
         _validate_host_argv(argv)
@@ -1312,13 +1463,37 @@ class HostSupervisor:
             raise ValueError("max_ticks must be an int in [1, 10000]")
         if type(interruptible) is not bool:
             raise ValueError("interruptible must be a bool")
+        if report_limit is not None:
+            if self._report_budget is None:
+                raise ValueError(
+                    "report_limit requires an enabled report_budget"
+                )
+            if (
+                type(report_limit) is not int
+                or not 1 <= report_limit <= self._report_budget
+            ):
+                raise ValueError(
+                    "report_limit must be an int in [1, report_budget]"
+                )
+        if type(report_discardable) is not bool:
+            raise ValueError("report_discardable must be a bool")
+        if report_discardable and report_limit is None:
+            raise ValueError(
+                "report_discardable is only allowed for capturing jobs"
+            )
         if len(self._jobs) >= self.MAX_JOBS:
             raise OverflowError("too many outstanding jobs")
 
         self._job_seq += 1
         job_id = self._job_seq
         self._jobs[job_id] = _HostJob(
-            job_id, argv, slots, max_ticks, interruptible
+            job_id,
+            argv,
+            slots,
+            max_ticks,
+            interruptible,
+            report_limit=report_limit,
+            report_discardable=report_discardable,
         )
         self._queued.append(self._jobs[job_id])
         return job_id
@@ -1331,6 +1506,11 @@ class HostSupervisor:
         if self._closed:
             raise RuntimeError("supervisor is closed")
         self._validate_tick(now)
+
+        # 0. Keep every captured stream moving even while the caller is
+        #    only advancing ticks: a diagnostic must never block on a full
+        #    pipe, regardless of overflow or result pickup.
+        self._pump_captures()
 
         # 1. Observe the supervised service's single-process lifecycle.
         if self._service_proc is not None:
@@ -1420,16 +1600,39 @@ class HostSupervisor:
             if not self._admissible(job, now):
                 continue
 
-            try:
-                proc = subprocess.Popen(
-                    job.argv, stdin=subprocess.DEVNULL
+            # Process admission has passed.  A capturing job additionally
+            # needs its full report reservation.  Only then may discardable,
+            # already-complete evidence be dropped to make room for this
+            # exact launch attempt; if room already exists, nothing is
+            # dropped.
+            if job.captures and not self._report_room_available(job):
+                if not self._evict_for(job):
+                    continue
+                if not self._report_room_available(job):
+                    continue
+
+            if job.captures:
+                popen_kwargs = dict(
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                 )
+            else:
+                popen_kwargs = dict(stdin=subprocess.DEVNULL)
+            try:
+                proc = subprocess.Popen(job.argv, **popen_kwargs)
             except OSError:
                 # A failed launch never occupies capacity and never blocks
-                # other jobs in the same reconciliation pass.
+                # other jobs in the same reconciliation pass.  Any bytes
+                # evicted on its behalf stay discarded and are not restored.
                 self._queued.pop(index)
                 self._finish(job, "start_error", None)
                 return True
+
+            if job.captures:
+                for stream in (proc.stdout, proc.stderr):
+                    os.set_blocking(stream.fileno(), False)
+                job.capture = _ReportCapture(job.report_limit)
 
             used = self._used_slots()
             self._queued.pop(index)
@@ -1462,11 +1665,121 @@ class HostSupervisor:
                 return False
         return True
 
+    # ------------------------------------------------------------------
+    # Report budget accounting
+    # ------------------------------------------------------------------
+
+    def _report_reserved(self):
+        # A running capture reserves its whole limit from launch until both
+        # streams are settled (which happens inside _finish).
+        return sum(
+            job.report_limit for job in self._running if job.captures
+        )
+
+    def _report_retained(self):
+        # Terminal, unclaimed, complete evidence occupies its actual bytes.
+        # Overflow/error/evicted/not-started reports retain nothing.
+        total = 0
+        for job in self._jobs.values():
+            if (
+                job.result is not None
+                and job.result.report_state == "complete"
+            ):
+                total += len(job.result.stdout) + len(job.result.stderr)
+        return total
+
+    def _report_room_available(self, job):
+        if self._report_budget is None:
+            return True
+        used = self._report_reserved() + self._report_retained()
+        return used + job.report_limit <= self._report_budget
+
+    def _evict_for(self, job):
+        """Drop discardable complete evidence so ``job`` can be reserved.
+
+        Only finished jobs whose evidence is explicitly discardable are
+        eligible; running jobs and must-keep evidence are never touched.
+        Nothing is discarded unless the total reclaimable bytes really make
+        this job's reservation possible; eviction never removes the result
+        record or its process outcome.
+        """
+        candidates = [
+            other
+            for other in self._jobs.values()
+            if other is not job
+            and other.result is not None
+            and other.report_discardable
+            and other.result.report_state == "complete"
+            and len(other.result.stdout) + len(other.result.stderr) > 0
+        ]
+        used = self._report_reserved() + self._report_retained()
+        shortage = used + job.report_limit - self._report_budget
+        # shortage > 0 because the caller only evicts when no room exists.
+        reclaimable = sum(
+            len(other.result.stdout) + len(other.result.stderr)
+            for other in candidates
+        )
+        if reclaimable < shortage:
+            return False
+        # Oldest evidence first; each eviction is one whole report, stopping
+        # as soon as the reservation fits.
+        candidates.sort(key=lambda other: other.job_id)
+        for other in candidates:
+            if self._report_room_available(job):
+                break
+            other.result = JobResult(
+                other.result.outcome,
+                other.result.returncode,
+                "evicted",
+                None,
+                None,
+            )
+        return True
+
+    def _pump_captures(self):
+        """Non-blocking drain pass over every running capture."""
+        for job in self._running:
+            capture = job.capture
+            if capture is not None:
+                capture.drain(
+                    job.proc.stdout.fileno(), job.proc.stderr.fileno()
+                )
+
     def _finish(self, job, outcome, returncode):
-        job.result = JobResult(outcome, returncode)
+        if job.captures:
+            if outcome == "start_error":
+                # The process never started: distinguish this from a real
+                # capture I/O failure.
+                job.result = JobResult(
+                    outcome, returncode, "not_started", None, None
+                )
+            else:
+                # The child has already been reaped (natural exit via poll,
+                # or an explicit terminate/kill).  Settle both streams to
+                # EOF before publishing any evidence, so an exited-but-not-
+                # fully-drained report is never handed out as complete.
+                capture = job.capture
+                capture.settle(job.proc)
+                state, out, err = capture.finalize()
+                job.capture = None
+                self._close_capture_pipes(job.proc)
+                job.result = JobResult(
+                    outcome, returncode, state, out, err
+                )
+        else:
+            job.result = JobResult(outcome, returncode)
         if job in self._running:
             self._running.remove(job)
         # A start_error job was never running and never occupied capacity.
+
+    @staticmethod
+    def _close_capture_pipes(proc):
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # Results, views and lifecycle
@@ -1479,6 +1792,8 @@ class HostSupervisor:
         if job is None or job.result is None:
             return None
         result = job.result
+        # Removing the record releases whatever evidence bytes or
+        # reservation it occupied; no new job is started here.
         del self._jobs[job_id]
         return result
 
@@ -1512,6 +1827,12 @@ class HostSupervisor:
             self._service_proc = None
         for job in list(self._running):
             _reap_child(job.proc)
+            if job.capture is not None:
+                # Best-effort drain so close cannot hang; all captured data
+                # and reservations are released with the records below.
+                job.capture.settle(job.proc)
+                job.capture = None
+                self._close_capture_pipes(job.proc)
         self._queued.clear()
         self._running.clear()
         self._jobs.clear()
