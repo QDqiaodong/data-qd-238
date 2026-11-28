@@ -1,11 +1,18 @@
 """Explicit reconciliation of one owned service process."""
 
 from dataclasses import dataclass
+import errno
+import fcntl
 import os
+import select
 import selectors
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
+import uuid
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 # Upper bound for a single report budget and per-job report limit.
@@ -114,6 +121,426 @@ class _Instance:
         return InstanceInfo(self.generation, self.pid, self.endpoint)
 
 
+# ----------------------------------------------------------------------
+# Offline maintenance coordination
+#
+# All coordination lives in a few files directly under the caller-provided
+# root and uses advisory ``flock`` locks, so the kernel releases every claim
+# the moment the last process holding it exits or is killed.  There is no
+# lease timeout, no stale-lock cleanup and no background server:
+#
+#   gate    - held for the few milliseconds a coordinator mutates state
+#   service - held by the service manager and inherited by the real payload
+#             for as long as that payload runs; it is the sole marker of a
+#             service that is entitled to access the data
+#   window  - held by the one offline maintenance window currently inside
+#   request - renamed into place atomically while a maintenance round is
+#             outstanding, unlinked only when that round is settled
+#
+# The service manager is a tiny trusted helper that starts the caller's
+# payload with the service lock descriptor inherited, waits for it and
+# exits.  If a controller is killed, the helper and the payload keep the
+# lock, so a maintenance window still cannot enter and another controller
+# still cannot start a second payload.
+# ----------------------------------------------------------------------
+
+_LOCK_GATE = "gate"
+_LOCK_SERVICE = "service"
+_LOCK_WINDOW = "window"
+_LOCK_REQUEST = "request"
+_LOCK_PREFIX = ".supervisor-maintenance-"
+
+
+def _helper_main():
+    """Entry point run inside the substituted helper process."""
+    lock_fd = int(os.environ["SUPERVISOR_LOCK_FD"])
+    ready_fd = int(os.environ["SUPERVISOR_READY_FD"])
+    argv = sys.argv[1:]
+
+    def say(text):
+        try:
+            os.write(ready_fd, text.encode("ascii"))
+        except OSError:
+            pass
+
+    try:
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, pass_fds=(lock_fd,)
+        )
+    except OSError as exc:
+        number = exc.errno if exc.errno is not None else 5
+        say("error %d\n" % number)
+        raise SystemExit(0)
+    say("ready %d\n" % proc.pid)
+    code = proc.wait()
+    # The payload is reaped: release run eligibility at once, before the
+    # status report.  From here on a maintenance window may enter without
+    # waiting for this helper to finish exiting.
+    try:
+        os.close(lock_fd)
+    except OSError:
+        pass
+    say("status %d\n" % code)
+    raise SystemExit(0)
+
+
+def _process_alive(pid):
+    """Best-effort liveness for a process we may not be able to wait on.
+
+    A zombie has already exited (its inherited descriptors are released) and
+    must count as gone; otherwise a helper killed just before its payload
+    would leave the controller waiting on a process that no longer runs.
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as handle:
+            fields = handle.read().rsplit(b")", 1)[-1].split()
+        if fields and fields[0] == b"Z":
+            return False
+    except OSError:
+        pass
+    return True
+
+
+def _validate_maintenance_root(root):
+    """Normalize and validate an existing absolute maintenance root."""
+    if type(root) is not str or not root or not os.path.isabs(root):
+        raise ValueError("maintenance root must be an absolute string path")
+    norm = os.path.normpath(root)
+    if not os.path.isdir(norm):
+        raise ValueError("maintenance root must be an existing directory")
+    return norm
+
+
+def _lock_path(root, name):
+    return os.path.join(root, _LOCK_PREFIX + name)
+
+
+def _open_lock_file(path):
+    return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+
+def _flock_blocking(fd):
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _flock_try(fd):
+    """Try to take the exclusive lock.
+
+    Returns True only when this fd now holds it, False when another holder
+    exists.  Any other coordination error propagates: callers must fail
+    closed rather than treat a broken lock probe as a free slot.
+    """
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+
+
+def _read_request(root):
+    """Return ``("pending", ticket)`` or ``(None, None)``.
+
+    Unreadable or malformed request state fails closed: it is reported as an
+    outstanding request so no participant treats coordination I/O trouble as
+    permission to run.
+    """
+    try:
+        with open(_lock_path(root, _LOCK_REQUEST), "rb") as handle:
+            raw = handle.read(256)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        # Coordination I/O trouble must fail closed: report an outstanding
+        # request so no participant treats it as permission to run.
+        return "pending", None
+    text = raw.decode("ascii", "replace").strip()
+    return "pending", (text or None)
+
+
+def _write_request(root, ticket):
+    path = _lock_path(root, _LOCK_REQUEST)
+    temp = "%s.tmp-%s" % (path, uuid.uuid4().hex)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, (ticket + "\n").encode("ascii"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _settle_request(root, ticket):
+    """Unlink our request under the gate, only if it is still the same one."""
+    gate = _open_lock_file(_lock_path(root, _LOCK_GATE))
+    try:
+        _flock_blocking(gate)
+        state, current = _read_request(root)
+        if state == "pending" and current is not None:
+            # A missing/odd ticket still belongs to this root; only settle
+            # when the recorded ticket is ours.
+            if current == ticket:
+                os.unlink(_lock_path(root, _LOCK_REQUEST))
+    finally:
+        os.close(gate)
+
+
+def _window_live_locked(root):
+    """Check (while the caller holds the gate) whether a window is inside."""
+    fd = _open_lock_file(_lock_path(root, _LOCK_WINDOW))
+    try:
+        if _flock_try(fd):
+            # Nobody holds it; closing releases our momentary probe.
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+def request_maintenance(root):
+    """Register (or re-observe) one outstanding maintenance round.
+
+    Returns the non-empty ticket for the current round.  Registration does
+    not wait for, or kill, any service.  A request survives controller exit,
+    controller kill and newly constructed supervisors; it ends only when a
+    maintenance window that owns the current ticket completes and exits.
+    """
+    root = _validate_maintenance_root(root)
+    gate = _open_lock_file(_lock_path(root, _LOCK_GATE))
+    try:
+        _flock_blocking(gate)
+        state, ticket = _read_request(root)
+        if state == "pending" and ticket is not None:
+            return ticket
+        ticket = uuid.uuid4().hex
+        _write_request(root, ticket)
+        return ticket
+    finally:
+        os.close(gate)
+
+
+class MaintenanceWindow:
+    """One offline-maintenance holding of a root.
+
+    Enter through :func:`maintenance_window`.  ``complete()`` records the
+    intent to finish; the outstanding request itself ends only when this
+    window exits normally afterwards.  Any other exit discards only this
+    holding and leaves the request (and its ticket) for a successor.
+    """
+
+    __slots__ = ("_root", "_ticket", "_state_fd", "_state", "_exited")
+
+    def __init__(self, root, ticket, state_fd):
+        self._root = root
+        self._ticket = ticket
+        self._state_fd = state_fd
+        self._state = "held"
+        self._exited = False
+
+    @property
+    def ticket(self):
+        return self._ticket
+
+    def complete(self):
+        if self._exited or self._state != "held":
+            raise RuntimeError("this maintenance window is no longer open")
+        self._state = "complete"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        was_complete = self._state == "complete"
+        self._state = "closed"
+        already_exited = self._exited
+        self._exited = True
+        try:
+            if exc_type is None and was_complete and not already_exited:
+                # A coordination I/O failure propagates without pretending
+                # the round ended; the request stays and keeps the service
+                # blocked for a later window to settle.
+                _settle_request(self._root, self._ticket)
+        finally:
+            if not already_exited:
+                try:
+                    os.close(self._state_fd)
+                except OSError:
+                    pass
+        return False
+
+
+def maintenance_window(root, ticket):
+    """Enter the single offline window for ``root`` and ``ticket``.
+
+    Unknown, stale or non-current tickets raise ``ValueError``.  A current
+    ticket still blocked by a service holding run eligibility, or by another
+    maintenance window, raises ``BlockingIOError`` without queueing or
+    consuming the ticket.
+    """
+    root = _validate_maintenance_root(root)
+    gate = _open_lock_file(_lock_path(root, _LOCK_GATE))
+    state_fd = None
+    try:
+        _flock_blocking(gate)
+        state, current = _read_request(root)
+        if state != "pending" or current is None or ticket != current:
+            raise ValueError("not the current maintenance ticket")
+        state_fd = _open_lock_file(_lock_path(root, _LOCK_WINDOW))
+        if not _flock_try(state_fd):
+            raise BlockingIOError("another maintenance window is open")
+        service_fd = _open_lock_file(_lock_path(root, _LOCK_SERVICE))
+        try:
+            if not _flock_try(service_fd):
+                raise BlockingIOError(
+                    "a service still holds run eligibility"
+                )
+        finally:
+            os.close(service_fd)
+        window = MaintenanceWindow(root, ticket, state_fd)
+        state_fd = None
+        return window
+    finally:
+        if state_fd is not None:
+            os.close(state_fd)
+        os.close(gate)
+
+
+class _MaintenanceBusy(Exception):
+    """A maintenance round or another service claimed the root first."""
+
+
+class _ServiceGrant:
+    """A running payload plus the helper that holds its eligibility lock."""
+
+    __slots__ = (
+        "owner",
+        "payload_pid",
+        "ready_fd",
+        "_buffer",
+        "status",
+        "eof",
+    )
+
+    def __init__(self, owner, payload_pid, ready_fd):
+        self.owner = owner
+        self.payload_pid = payload_pid
+        self.ready_fd = ready_fd
+        self._buffer = b""
+        self.status = None
+        self.eof = False
+
+    def close_pipe(self):
+        if self.ready_fd is not None:
+            try:
+                os.close(self.ready_fd)
+            except OSError:
+                pass
+            self.ready_fd = None
+
+    def read_status(self, timeout=5.0):
+        """Read the payload exit status the helper reports after waiting.
+
+        Returns the exit code, or ``None`` if the report has not arrived.
+        On pipe EOF without a status line the helper died first; the caller
+        may then probe the payload process itself, which is never ours to
+        reap and so must not be ``wait()``-ed.
+        """
+        if self.status is not None:
+            return self.status
+        if self.ready_fd is None:
+            return None
+        deadline = time.monotonic() + timeout
+        while True:
+            while b"\n" in self._buffer:
+                line, self._buffer = self._buffer.split(b"\n", 1)
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == b"status":
+                    try:
+                        self.status = int(parts[1])
+                    except ValueError:
+                        continue
+                    return self.status
+            if self.eof:
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                ready, _, _ = select.select(
+                    [self.ready_fd], [], [], remaining
+                )
+            except OSError:
+                self.eof = True
+                return None
+            if not ready:
+                return None
+            try:
+                chunk = os.read(self.ready_fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError:
+                self.eof = True
+                return None
+            if not chunk:
+                self.eof = True
+                return None
+            self._buffer += chunk
+
+
+def _read_ready_line(fd, timeout=5.0):
+    """Read one line from the helper's ready pipe.
+
+    Returns ``(line, complete, remainder)``.  The remainder holds any bytes
+    that arrived after the newline in the same read (for example a payload
+    that exited immediately, whose status line followed "ready").
+    """
+    buffer = b""
+    deadline = time.monotonic() + timeout
+    while b"\n" not in buffer:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return buffer, False, b""
+        try:
+            ready, _, _ = select.select([fd], [], [], remaining)
+        except OSError:
+            return buffer, False, b""
+        if not ready:
+            return buffer, False, b""
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
+        except OSError:
+            return buffer, False, b""
+        if not chunk:
+            return buffer, False, b""
+        buffer += chunk
+    line, remainder = buffer.split(b"\n", 1)
+    return line, True, remainder
+
+
+def _oserror_from_errno(number, filename=None):
+    if number == errno.ENOENT:
+        return FileNotFoundError(number, os.strerror(number), filename)
+    if number == errno.EACCES:
+        return PermissionError(number, os.strerror(number), filename)
+    return OSError(number, os.strerror(number), filename)
+
+
 class Supervisor:
     MAX_LEASES = 1024
     MAX_ARGV_ITEMS = 64
@@ -123,6 +550,7 @@ class Supervisor:
         self,
         *,
         rolling: bool = False,
+        maintenance_root=None,
         ready_timeout: int = 3,
         drain_timeout: int = 6,
         delay: int = 2,
@@ -156,6 +584,22 @@ class Supervisor:
         self._next_start = None
         self._last_exit = None
         self._last_tick = None
+
+        # Optional offline-maintenance coordination.  ``_maintenance`` is the
+        # normalized root path; ``_service_grant`` holds this instance's
+        # read-eligibility and the helper that keeps it alive across a
+        # controller kill; ``_maintenance_since`` suppresses backoff while a
+        # request is outstanding.
+        self._maintenance: Optional[str] = None
+        self._service_grant: Optional[_ServiceGrant] = None
+        self._maintenance_since = False
+        self._exit_pending = False
+        if maintenance_root is not None:
+            if rolling:
+                raise ValueError(
+                    "maintenance_root cannot be combined with rolling mode"
+                )
+            self._maintenance = _validate_maintenance_root(maintenance_root)
 
         # Rolling-update state.
         self._consumed_target = None
@@ -201,6 +645,9 @@ class Supervisor:
         self._last_tick = now
 
     def _stop_child(self):
+        if self._maintenance is not None:
+            self._drop_service_grant()
+            return
         child = self._child
         if child is not None:
             if child.poll() is None:
@@ -212,6 +659,412 @@ class Supervisor:
                     child.wait()
             self._child = None
 
+    # ------------------------------------------------------------------
+    # Maintenance mode (classic target, offline-maintenance coordination)
+    # ------------------------------------------------------------------
+
+    def _drop_service_grant(self):
+        """Terminate our payload, reap it, free the inherited eligibility.
+
+        When the helper is gone (for example killed together with an older
+        controller), the payload is already orphaned and its exit cannot be
+        reported, so a real liveness check stands in for the report.  Never
+        free eligibility unless the payload is confirmed gone.  A planned
+        stop does not consume the accidental-exit backoff clock.
+        """
+        grant = self._service_grant
+        if grant is None:
+            return True
+        if grant.status is None:
+            try:
+                os.kill(grant.payload_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            status = grant.read_status(timeout=1.0)
+            if status is None and not grant.eof:
+                # The helper still runs: escalate and let it reap.
+                try:
+                    os.kill(grant.payload_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                status = grant.read_status(timeout=5.0)
+            elif status is None and grant.eof:
+                self._await_payload_gone(grant, 5.0)
+        if _process_alive(grant.payload_pid):
+            return False
+        helper = self._child
+        if helper is not None:
+            try:
+                helper.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        grant.close_pipe()
+        self._service_grant = None
+        self._child = None
+        if grant.status is not None:
+            self._last_exit = grant.status
+        return True
+
+    def _await_payload_gone(self, grant, timeout):
+        deadline = time.monotonic() + timeout
+        while _process_alive(grant.payload_pid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
+        return True
+
+    def _acquire_spawn_lock(self):
+        """Return an exclusively held service-lock fd, or ``None``.
+
+        The check for an outstanding request / live window and the taking
+        of run eligibility happen under the same gate, so a request that is
+        registered before this call can never be bypassed by a start.  A
+        start that wins the race owns eligibility and its payload is then
+        protected by the service lock until it really exits.
+        """
+        root = self._maintenance
+        gate = _open_lock_file(_lock_path(root, _LOCK_GATE))
+        try:
+            _flock_blocking(gate)
+            state, _ticket = _read_request(root)
+            if state == "pending" or _window_live_locked(root):
+                return None
+            service_fd = _open_lock_file(_lock_path(root, _LOCK_SERVICE))
+            if not _flock_try(service_fd):
+                os.close(service_fd)
+                return None
+            return service_fd
+        finally:
+            os.close(gate)
+
+    def _spawn_maintenance_service(self, argv):
+        """Start the helper (which starts the payload) owning eligibility.
+
+        Raises the same ``OSError`` a direct ``Popen`` would for a payload
+        that cannot execute, leaving no grant, lock or helper behind.  If a
+        maintenance request or window appeared first, raises the private
+        ``_MaintenanceBusy`` instead of starting a second service.
+        """
+        service_fd = self._acquire_spawn_lock()
+        if service_fd is None:
+            raise _MaintenanceBusy()
+        return self._start_helper_with_lock(service_fd, argv)
+
+    def _start_helper_with_lock(self, service_fd, argv):
+        ready_r = ready_w = None
+        try:
+            ready_r, ready_w = os.pipe()
+            env = dict(os.environ)
+            env["SUPERVISOR_LOCK_FD"] = str(service_fd)
+            env["SUPERVISOR_READY_FD"] = str(ready_w)
+            # ``-I`` isolates the helper from environment/site customisation;
+            # the module location is therefore embedded explicitly.
+            module_dir = os.path.dirname(os.path.abspath(__file__))
+            helper_argv = (
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys; sys.path.insert(0, %r); "
+                "import supervisor; supervisor._helper_main()"
+                % (module_dir,),
+                *argv,
+            )
+            try:
+                proc = subprocess.Popen(
+                    helper_argv,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    pass_fds=(service_fd, ready_w),
+                )
+            except OSError:
+                os.close(service_fd)
+                raise
+            os.close(ready_w)
+            ready_w = None
+            os.close(service_fd)
+            service_fd = None
+
+            line, complete, remainder = _read_ready_line(ready_r)
+            words = line.split()
+            if complete and len(words) == 2 and words[0] == b"ready":
+                try:
+                    payload_pid = int(words[1])
+                except ValueError:
+                    payload_pid = None
+                if payload_pid is not None:
+                    grant = _ServiceGrant(self, payload_pid, ready_r)
+                    grant._buffer = remainder
+                    ready_r = None
+                    self._service_grant = grant
+                    self._child = proc
+                    return grant
+                self._reap_helper(proc)
+                raise OSError(errno.EIO, "helper reported a bad pid")
+            if complete and len(words) == 2 and words[0] == b"error":
+                try:
+                    number = int(words[1])
+                except ValueError:
+                    number = errno.EIO
+                self._reap_helper(proc)
+                raise _oserror_from_errno(number, argv[0])
+            # The helper died before reporting; deterministically a start
+            # failure.  Never leave run eligibility held by our dead helper.
+            self._reap_helper(proc)
+            raise OSError(errno.EIO, "service helper failed to start")
+        except BaseException:
+            for fd in (ready_r, ready_w, service_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            raise
+
+    @staticmethod
+    def _reap_helper(proc):
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _read_maintenance_state(self):
+        """Snapshot under the gate: (pending, ticket, window_live, service_live).
+
+        Every probe opens its own descriptor, so merely observing never
+        keeps a lock alive.  Unreadable request state fails closed (pending);
+        a lock-probe I/O error propagates as ``OSError`` and a caller must
+        treat it as a blocking condition, never as a free root.
+        """
+        root = self._maintenance
+        gate = _open_lock_file(_lock_path(root, _LOCK_GATE))
+        try:
+            _flock_blocking(gate)
+            state, ticket = _read_request(root)
+            window_live = _window_live_locked(root)
+            service_fd = _open_lock_file(_lock_path(root, _LOCK_SERVICE))
+            try:
+                service_live = not _flock_try(service_fd)
+            finally:
+                os.close(service_fd)
+        finally:
+            os.close(gate)
+        return state == "pending", ticket, window_live, service_live
+
+    def _observe_owned_service(self, now):
+        """Reap our payload if it really exited; return True when gone.
+
+        Only the actual exit boundary releases our grant and the run
+        eligibility it inherited.  Normally that is the helper's post-wait
+        status report.  If the helper itself died without reporting, a real
+        ``kill(pid, 0)`` liveness check on the payload -- never a guess or a
+        timer -- decides whether eligibility is still genuinely held.
+        """
+        grant = self._service_grant
+        if grant is None:
+            return True
+        status = grant.read_status(timeout=0.05)
+        if status is None and grant.eof:
+            # The helper vanished; look at the payload it was told to run.
+            if _process_alive(grant.payload_pid):
+                return False
+            status = None
+        if status is None and not grant.eof:
+            return False
+        helper = self._child
+        if helper is not None:
+            try:
+                helper.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        self._service_grant = None
+        self._child = None
+        if status is not None:
+            self._last_exit = status
+        grant.close_pipe()
+        return True
+
+    def _exit_recovery(self, now):
+        """Apply normal accidental-exit backoff unless maintenance was seen."""
+        if not self._maintenance_since:
+            self._next_start = now + self._delay
+            self._delay = min(self._delay * 2, self._cap)
+        self._maintenance_since = False
+
+    def _reconcile_maintenance(self, now):
+        try:
+            pending, _ticket, window_live, service_live = (
+                self._read_maintenance_state()
+            )
+        except OSError:
+            # Coordination I/O trouble must not run or reap on a guess:
+            # treat the root as blocked for this pass.
+            return Status("maintenance", last_exit=self._last_exit)
+        desired = self._desired
+
+        if desired != self._running_spec:
+            # A deliberately changed target is a planned switch: reap our
+            # own payload and start the replacement from a clean slate.
+            if self._service_grant is not None:
+                self._drop_service_grant()
+                self._observe_owned_service(now)
+            self._running_spec = desired
+            self._next_start = self._last_exit = None
+            self._delay = self._base
+            self._maintenance_since = False
+            self._exit_pending = False
+            try:
+                pending, _ticket, window_live, service_live = (
+                    self._read_maintenance_state()
+                )
+            except OSError:
+                return Status("maintenance", last_exit=self._last_exit)
+
+        if desired is None:
+            self._observe_owned_service(now)
+            self._drop_service_grant()
+            self._maintenance_since = False
+            self._next_start = None
+            return Status("stopped", last_exit=self._last_exit)
+
+        owns = self._service_grant is not None
+        released = False
+        if owns:
+            # A helper whose payload has already exited frees eligibility
+            # even before we observe the report; settle that first so our
+            # own grant is not mistaken for a foreign holder below.
+            alive = not self._observe_owned_service(now)
+            released = not alive
+        else:
+            alive = False
+        if owns and not alive:
+            # A real accidental exit (possibly already observed by
+            # wait_child) always starts the normal backoff exactly once.
+            self._exit_recovery(now)
+            self._exit_pending = False
+            owns = False
+            released = True
+        elif self._exit_pending:
+            # wait_child observed the exit between reconciles.
+            self._exit_pending = False
+            self._exit_recovery(now)
+            released = True
+        if released:
+            # Our own lock is gone now; re-read so a stale "live" snapshot
+            # cannot masquerade as a foreign holder.
+            try:
+                pending, _ticket, window_live, service_live = (
+                    self._read_maintenance_state()
+                )
+            except OSError:
+                return Status("maintenance", last_exit=self._last_exit)
+        blocked = pending or window_live or (service_live and not owns)
+
+        if blocked:
+            if pending or window_live:
+                # Seeing a maintenance round ends inherited failure backoff:
+                # once the round settles, the next eligible reconciliation
+                # starts immediately.
+                self._maintenance_since = True
+                self._next_start = None
+                self._delay = self._base
+            if self._service_grant is not None:
+                # This instance's own payload must really exit and be reaped;
+                # only that boundary releases run eligibility.
+                self._drop_service_grant()
+                self._observe_owned_service(now)
+            phase = "maintenance" if pending or window_live else "occupied"
+            return Status(phase, last_exit=self._last_exit)
+
+        if owns:
+            return Status(
+                "running",
+                pid=self._service_grant.payload_pid,
+                last_exit=self._last_exit,
+            )
+        if self._next_start is not None and now < self._next_start:
+            return Status(
+                "backoff",
+                next_start=self._next_start,
+                last_exit=self._last_exit,
+            )
+
+        try:
+            self._spawn_maintenance_service(desired)
+        except _MaintenanceBusy:
+            # A request or window won the race after our snapshot: do not
+            # start; report the blocking state without starting a second
+            # service.  Look again so the phase is accurate.
+            try:
+                pending, _ticket, window_live, service_live = (
+                    self._read_maintenance_state()
+                )
+            except OSError:
+                return Status("maintenance", last_exit=self._last_exit)
+            if pending or window_live:
+                self._maintenance_since = True
+                self._next_start = None
+                self._delay = self._base
+            return Status(
+                "maintenance"
+                if pending or window_live
+                else "occupied",
+                last_exit=self._last_exit,
+            )
+        except OSError:
+            # Match classic mode: a real start failure is reported to the
+            # caller and leaves no run eligibility or grant behind.
+            self._maintenance_since = False
+            raise
+        self._next_start = None
+        self._maintenance_since = False
+        return Status(
+            "running",
+            pid=self._service_grant.payload_pid,
+            last_exit=self._last_exit,
+        )
+
+    def _wait_child_maintenance(self, timeout):
+        grant = self._service_grant
+        if grant is None:
+            raise RuntimeError("no owned child")
+        deadline = time.monotonic() + timeout
+        while True:
+            status = grant.read_status(timeout=0.05)
+            if status is not None or grant.eof:
+                if status is None and _process_alive(grant.payload_pid):
+                    # The helper died but the payload still runs; we cannot
+                    # wait for it as our own child.  Leave the grant for a
+                    # later reconcile to observe.
+                    raise RuntimeError("cannot observe the owned child exit")
+                helper = self._child
+                if helper is not None:
+                    try:
+                        helper.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                self._service_grant = None
+                self._child = None
+                if status is not None:
+                    self._last_exit = status
+                grant.close_pipe()
+                # Remember that an exit was observed so the next reconcile
+                # applies the ordinary restart clock exactly once.
+                self._exit_pending = True
+                if status is None:
+                    raise RuntimeError("cannot observe the owned child exit")
+                return status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(
+                    "supervised maintenance child", timeout
+                )
+            time.sleep(min(0.01, remaining))
+
     def reconcile(self, now):
         self._validate_tick(now)
         if not self._rolling:
@@ -219,6 +1072,8 @@ class Supervisor:
         return self._reconcile_rolling(now)
 
     def _reconcile_classic(self, now):
+        if self._maintenance is not None:
+            return self._reconcile_maintenance(now)
         if self._desired != self._running_spec:
             self._stop_child()
             self._running_spec = self._desired
@@ -253,6 +1108,8 @@ class Supervisor:
     def wait_child(self, timeout):
         """Observe a real child exit without starting a replacement."""
         if not self._rolling:
+            if self._maintenance is not None:
+                return self._wait_child_maintenance(timeout)
             if self._child is None:
                 raise RuntimeError("no owned child")
             return self._child.wait(timeout=timeout)
@@ -267,8 +1124,13 @@ class Supervisor:
 
     def close(self):
         if not self._rolling:
-            self.target(None)
-            self.reconcile(0 if self._last_tick is None else self._last_tick)
+            try:
+                self.target(None)
+                self.reconcile(
+                    0 if self._last_tick is None else self._last_tick
+                )
+            finally:
+                self._drop_service_grant()
             return
 
         try:
